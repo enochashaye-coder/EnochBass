@@ -11,6 +11,14 @@ jobs:
         run: cmake -S . -B build -A x64
       - name: Build
         run: cmake --build build --config Release --target EnochBass_VST3 -j 4
+      - name: Validate the plugin (pluginval)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://github.com/Tracktion/pluginval/releases/download/v1.0.3/pluginval_Windows.zip" -OutFile pluginval.zip
+          Expand-Archive pluginval.zip -DestinationPath pluginval
+          $p = Start-Process -FilePath "pluginval/pluginval.exe" -ArgumentList '--strictness-level 8 --timeout-ms 240000 --verbose --output-dir pvlog --validate "build/EnochBass_artefacts/Release/VST3/Enoch Bass.vst3"' -Wait -PassThru -NoNewWindow
+          Get-ChildItem pvlog -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Tail 60 }
+          if ($p.ExitCode -ne 0) { exit 1 }
       - name: Collect symbols (.pdb, for crash dumps)
         shell: pwsh
         run: |

@@ -74,6 +74,11 @@ juce::AudioProcessorValueTreeState::ParameterLayout EnochSoloProcessor::createLa
     flt ("trHuman", "Transition Humanize", 0.f, 100.f, 30.f);
     l.add (std::make_unique<juce::AudioParameterChoice> (P { "trArt", 1 }, "Transition Articulation", juce::StringArray { "Auto", "Plain", "Allow slides and hammer-ons" }, 0));
     boolean ("chordTrack", "Write Chord Pad Track", false);
+    {   // v3.16 ENOCH BRAIN
+        struct Sw { const char* id; const char* name; bool def; };
+        static const Sw sw[] = { { "bandLink", "Band Link: Follow the Other Enoch", false }, { "lisChords", "Listen: Learn Chords", true }, { "lisGroove", "Listen: Learn Groove", true }, { "lisSections", "Listen: Learn Sections", true } };
+        for (const auto& w : sw) l.add (std::make_unique<juce::AudioParameterBool> (P { w.id, 1 }, w.name, w.def, juce::AudioParameterBoolAttributes().withAutomatable (false)));
+    }
     flt ("refAmount", "Reference Influence", 0.f, 1.f, 0.7f);
     choice ("refTempo", "Reference Tempo", juce::StringArray { "As detected", "Twice as fast", "Half as fast" }, 0);
     choice ("refShift", "Reference Bar Line", juce::StringArray { "Auto", "+1/16", "+1/8", "+3/16", "+1 beat", "+2 beats", "+3 beats" }, 0);
@@ -286,7 +291,7 @@ EnochSoloProcessor::EnochSoloProcessor()
     for (auto* id : kFinIds) apvts.addParameterListener (id, this);
     seed = (uint64_t) juce::Random::getSystemRandom().nextInt64();
     hSeed = (uint64_t) juce::Random::getSystemRandom().nextInt64();
-    regenerate (false, true);
+    regenerate (false, true); needRegen = false;
     startTimerHz (30);       // v3.5: parameter changes are applied here, so a little quicker
     enochlog::write ("instance created");
 }
@@ -338,6 +343,8 @@ void EnochSoloProcessor::buildPanic (juce::MidiBuffer& pb)
     for (int ch = 1; ch <= 16; ++ch)
     {
         pb.addEvent (juce::MidiMessage::controllerEvent (ch, 64, 0), 0);    // sustain up
+        pb.addEvent (juce::MidiMessage::controllerEvent (ch, 66, 0), 0);    // v3.16: sostenuto and soft pedal up
+        pb.addEvent (juce::MidiMessage::controllerEvent (ch, 67, 0), 0);
         pb.addEvent (juce::MidiMessage::controllerEvent (ch, 1, 0), 0);     // modulation to zero
         pb.addEvent (juce::MidiMessage::controllerEvent (ch, 11, 127), 0);  // expression back to full
         pb.addEvent (juce::MidiMessage::pitchWheel (ch, 8192), 0);          // pitch bend to centre
@@ -360,11 +367,16 @@ void EnochSoloProcessor::releaseResources()
 // bypassed: the DAW no longer hears this plugin's output, so every note we sent is released at once
 void EnochSoloProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
+    buffer.clear();                          // v3.16: the side-chain shares this buffer: it must not leak to the output
+    midi.clear();
+    if (bypassReleased) return;              // v3.16: the release goes out once (it used to be sent again in every block: ~100 messages each)
+    bypassReleased = true;
     auto& pb = rtPanic; buildPanic (pb); panicBuf.addEvents (pb, 0, 1 << 30, 0);
-    midi.clear(); midi.addEvents (panicBuf, 0, buffer.getNumSamples(), 0);
+    midi.addEvents (panicBuf, 0, buffer.getNumSamples(), 0);
     { const juce::SpinLock::ScopedTryLockType lk (hwLock); if (lk.isLocked() && hwOut) hwOut->sendBlockOfMessages (panicBuf, juce::Time::getMillisecondCounterHiRes() + 2.0, sr); }
     panicBuf.clear();
     player.allNotesOff();
+    wasRunning = false; expectedNext = -1.0;
 }
 
 // Delays (MIDI Delay for external output, Built-in Delay for the internal sounds): events leave delaySamples late.
@@ -460,7 +472,7 @@ Settings EnochSoloProcessor::currentSettings() const
         if (s.routed) { const auto d = getRoute (slot, 0).dest; s.ksActive = (d == RD_External || d == RD_Both || d == RD_Hardware); }
         else { auto* sp = srcParams[(size_t) slot]; s.ksActive = sp != nullptr && (int) sp->load() == (int) TestPlayer::S_External; }   // null for instruments this plugin does not have
     }
-    s.grooveProfile = grooveProfile;
+    s.grooveProfile = grooveProfile ? grooveProfile : bandGroove;       // v3.16 Band Link: the solo locks to the bass line when no loop is loaded
     s.grooveAmount = getF (apvts, "grooveAmount");
     s.grooveTempo = juce::jlimit (0, 2, getI (apvts, "grooveTempo"));
     {
@@ -509,6 +521,18 @@ std::shared_ptr<EnochSoloProcessor::Snapshot> EnochSoloProcessor::makeSnapshot (
         }
         snap->events.push_back ({ e.t, m });
     }
+    // v3.16: two parts routed to the same channel can hold the same note at once: the note is started again and let go once, at the end of
+    // the last one (its first note-off used to cut the other part, and an instrument that counts note-ons kept it ringing)
+    {
+        std::array<std::array<int, 128>, 17> held {}; std::vector<Playback> out; out.reserve (snap->events.size() + 16);
+        for (auto& e : snap->events)
+        {
+            if (e.msg.isNoteOn()) { auto& h = held[(size_t) e.msg.getChannel()][(size_t) e.msg.getNoteNumber()]; if (h++ > 0) out.push_back ({ e.beat, juce::MidiMessage::noteOff (e.msg.getChannel(), e.msg.getNoteNumber()) }); }
+            else if (e.msg.isNoteOff()) { auto& h = held[(size_t) e.msg.getChannel()][(size_t) e.msg.getNoteNumber()]; if (h > 0 && --h > 0) continue; }
+            out.push_back (e);
+        }
+        snap->events = std::move (out);
+    }
     for (auto& e : p.playEvents)
     {
         const int ch = e.track + 1;
@@ -532,7 +556,7 @@ std::shared_ptr<EnochSoloProcessor::Snapshot> EnochSoloProcessor::makeSnapshot (
 
 void EnochSoloProcessor::publishMaster()
 {
-    master.phraseCuts = phraseCuts;
+    master.phraseCuts = phraseCuts; shownLibrary = getI (apvts, "library");
     Pattern copy = master;
     auto snap = makeSnapshot (std::move (copy));
     snap->number = ++snapCounter;
@@ -564,6 +588,8 @@ void EnochSoloProcessor::regenerate (bool newSeed, bool pushHistory)
         histIndex = (int) history.size() - 1;
     }
     Settings s = currentSettings();
+    shownParams = genParams(); handEdited = false;
+    if (auto it = chordSeedOf.find (seed); it != chordSeedOf.end()) s.chordSeed = it->second;
     if (! phraseLocks.empty())
     {
         // locked phrases survive: same chords, new notes everywhere else, then the locked notes are put back
@@ -573,7 +599,7 @@ void EnochSoloProcessor::regenerate (bool newSeed, bool pushHistory)
         if (same)
         {
             const Pattern old = master;
-            s.chordSeed = old.s.chordSeed ? old.s.chordSeed : old.s.seed;
+            s.chordSeed = old.s.chordSeed ? old.s.chordSeed : old.s.seed; if (s.chordSeed != seed) chordSeedOf[seed] = s.chordSeed;
             master = Generator::generate (s);
             mergeLocked (master, old, phraseLocks);
             applyBarLocks (master, true);
@@ -618,39 +644,94 @@ void EnochSoloProcessor::refinalize()
 
 //==============================================================================
 // editing
+std::vector<float> EnochSoloProcessor::genParams() const
+{
+    std::vector<float> v; v.reserve (sizeof (kGenIds) / sizeof (kGenIds[0]));
+    for (auto* id : kGenIds) v.push_back (getF (apvts, id));
+    return v;
+}
+
+EnochSoloProcessor::EditState EnochSoloProcessor::captureEdit() const
+{
+    EditState e; e.p = master; e.bc = barChords; e.busy = barBusy; e.speed = barSpeed;
+    e.section = barSection; e.salt = transSalt;
+    e.seed = seed; e.hSeed = hSeed; e.histIndex = histIndex; e.edited = handEdited; e.params = shownParams; e.library = shownLibrary;
+    e.chordText = chordText; e.chordStatus = chordStatus; e.ref = refProfile; e.groove = grooveProfile;
+    return e;
+}
+
+void EnochSoloProcessor::applyEdit (EditState&& e)
+{
+    master = std::move (e.p); barChords = std::move (e.bc); barBusy = std::move (e.busy); barSpeed = std::move (e.speed);
+    barSection = std::move (e.section); transSalt = std::move (e.salt);
+    seed = e.seed; hSeed = e.hSeed; handEdited = e.edited;
+    if (e.startBar >= 0) { const bool was = loadingState; loadingState = true; setParam ("startBar", (float) e.startBar); loadingState = was; }
+    if (e.histIndex >= 0 && e.histIndex < (int) history.size()) histIndex = e.histIndex;
+    chordText = e.chordText; chordStatus = e.chordStatus; refProfile = e.ref; grooveProfile = e.groove;
+    // the knobs go back to the values that wrote this take (without writing it again)
+    if (e.params.size() == sizeof (kGenIds) / sizeof (kGenIds[0]))
+    {
+        const bool was = loadingState; loadingState = true;
+        const int instBefore = getI (apvts, "inst");
+        for (size_t i = 0; i < e.params.size(); ++i) if (std::abs (getF (apvts, kGenIds[i]) - e.params[i]) > 1.0e-6f) setParam (kGenIds[i], e.params[i]);
+        if (getI (apvts, "inst") != instBefore && e.library >= 0) { setParam ("library", (float) e.library); panicRequest.store (true); }
+        loadingState = was;
+        shownParams = std::move (e.params);
+    }
+    needRegen = false; clearBarChordsPending = false;
+    phraseCuts = master.phraseCuts;              // v3.14.1: your phrase / bar splits come back with the notes
+    refreshLockedBars();
+    publishMaster();
+}
+
 void EnochSoloProcessor::pushUndo()
 {
-    undoStack.push_back ({ master, barChords, barBusy });
+    undoStack.push_back (captureEdit());
     if (undoStack.size() > 60) undoStack.erase (undoStack.begin());
     redoStack.clear();
+}
+
+void EnochSoloProcessor::pushAutoUndo()
+{
+    if (skipAutoUndo || master.raw.empty()) return;
+    const auto now = juce::Time::getMillisecondCounter();
+    const bool sameMove = ! undoStack.empty() && undoStack.back().autoStep && now - lastAutoUndo < 1500;
+    lastAutoUndo = now;
+    if (sameMove) return;                         // still turning the same knob
+    // automation can move knobs for minutes: at most 20 such steps in a row, so it never pushes your own edits out of the list
+    int run = 0; for (auto it = undoStack.rbegin(); it != undoStack.rend() && it->autoStep; ++it) ++run;
+    if (run >= 20) undoStack.erase (undoStack.end() - run);
+    pushUndo();
+    undoStack.back().autoStep = true;
+}
+
+void EnochSoloProcessor::regenerateNow()
+{
+    const bool was = skipAutoUndo; skipAutoUndo = true;
+    needRegen = true; timerCallback();
+    skipAutoUndo = was;
 }
 
 void EnochSoloProcessor::undo()
 {
     if (undoStack.empty()) return;
-    redoStack.push_back ({ master, barChords, barBusy });
-    master = std::move (undoStack.back().p); barChords = std::move (undoStack.back().bc); barBusy = std::move (undoStack.back().busy);
-    undoStack.pop_back();
-    phraseCuts = master.phraseCuts;              // v3.14.1: your phrase / bar splits come back with the notes
-    refreshLockedBars();
-    publishMaster();
+    redoStack.push_back (captureEdit()); if (undoStack.back().startBar >= 0) redoStack.back().startBar = getI (apvts, "startBar");
+    auto e = std::move (undoStack.back()); undoStack.pop_back();
+    applyEdit (std::move (e));
 }
 
 void EnochSoloProcessor::redo()
 {
     if (redoStack.empty()) return;
-    undoStack.push_back ({ master, barChords, barBusy });
-    master = std::move (redoStack.back().p); barChords = std::move (redoStack.back().bc); barBusy = std::move (redoStack.back().busy);
-    redoStack.pop_back();
-    phraseCuts = master.phraseCuts;              // v3.14.1: your phrase / bar splits come back with the notes
-    refreshLockedBars();
-    publishMaster();
+    undoStack.push_back (captureEdit()); if (redoStack.back().startBar >= 0) undoStack.back().startBar = getI (apvts, "startBar");
+    auto e = std::move (redoStack.back()); redoStack.pop_back();
+    applyEdit (std::move (e));
 }
 
 void EnochSoloProcessor::commitRaw (std::vector<Note> raw)
 {
     std::stable_sort (raw.begin(), raw.end(), [] (const Note& a, const Note& b) { return a.start < b.start; });
-    master.raw = std::move (raw);
+    master.raw = std::move (raw); handEdited = true;
     applyBarLocks (master, false);
     Settings s = editSettings(); s.barChords = master.s.barChords;
     Generator::finalize (master, s);
@@ -755,7 +836,7 @@ void EnochSoloProcessor::clearBarChords()
 
 void EnochSoloProcessor::rerollBars (int bar0, int bar1)
 {
-    pushUndo();
+    pushUndo(); handEdited = true;
     Settings s = editSettings(); s.barChords = barChords;
     Generator::rerollRegion (master, s, std::max (0, bar0), std::min (master.bars, bar1 + 1), (uint64_t) juce::Random::getSystemRandom().nextInt64());
     Generator::finalize (master, s);
@@ -768,6 +849,7 @@ void EnochSoloProcessor::applyBusy (int bar0, int bar1, float busy, uint64_t sd)
     if (bars <= 0) return;
     bar0 = std::max (0, bar0); bar1 = std::min (bars - 1, bar1);
     if (bar1 < bar0) return;
+    handEdited = true;
     if ((int) barBusy.size() < bars) barBusy.resize ((size_t) bars, -1.f);
     for (int b = bar0; b <= bar1; ++b) barBusy[(size_t) b] = busy < 0.f ? -1.f : juce::jlimit (0.f, 1.f, busy);
     Settings s = editSettings(); s.barChords = barChords;
@@ -783,6 +865,7 @@ void EnochSoloProcessor::applyBarSpeed (int bar0, int bar1, int speed, uint64_t 
     bar0 = std::max (0, bar0); bar1 = std::min (bars - 1, bar1);
     if (bar1 < bar0) return;
     pushUndo();
+    handEdited = true;
     if ((int) barSpeed.size() < bars) barSpeed.resize ((size_t) bars, -1);
     for (int b = bar0; b <= bar1; ++b) barSpeed[(size_t) b] = juce::jlimit (-1, 1, speed);
     Settings s = editSettings(); s.barChords = barChords;
@@ -893,7 +976,7 @@ void EnochSoloProcessor::clearPhraseCuts() { if (phraseCuts.empty()) return; pus
 
 void EnochSoloProcessor::rerollPhrase (const Phrase& ph)
 {
-    pushUndo();
+    pushUndo(); handEdited = true;
     Settings s = editSettings(); s.barChords = barChords;
     Settings q = s;
     q.chordSeed = s.chordSeed ? s.chordSeed : s.seed;
@@ -965,6 +1048,7 @@ bool EnochSoloProcessor::loadMyStyle (const juce::String& name, juce::String& me
     std::unique_ptr<juce::XmlElement> xml (juce::XmlDocument::parse (f));
     if (xml == nullptr || ! xml->hasTagName ("EnochStyle")) { message = "Could not read that style."; return false; }
     const auto t = juce::ValueTree::fromXml (*xml);
+    pushUndo();
     loadingState = true;
     for (auto* id : { "inst", "artist", "genre", "mode", "octave", "harmony", "refTempo", "refShift" })
         if (t.hasProperty (id)) setParam (id, (float) (int) t.getProperty (id));
@@ -991,8 +1075,8 @@ bool EnochSoloProcessor::loadMyStyle (const juce::String& name, juce::String& me
     }
     barBusy.clear(); barSpeed.clear();
     loadingState = false;
-    needRegen = true; timerCallback();
-    tryAnother();
+    needRegen = false; needFinalize = false;
+    regenerate (true, true);
     message = "Loaded \"" + name + "\".";
     return true;
 }
@@ -1024,9 +1108,10 @@ bool EnochSoloProcessor::learnFromSolo (juce::String& message)
     prof->name = "My bass line - " + P.styleName;
     prof->fromMidi = true; prof->bpm = P.s.bpm; prof->phase = 0.0; prof->lengthSec = P.lengthBeats * spb; prof->notes = std::move (notes);
     if (! prof->valid()) { message = "This bass line has too few notes to learn from."; return false; }
+    pushUndo();
     refProfile = prof;
     message = juce::String();
-    tryAnother();
+    tryAnother (false);
     return true;
 }
 
@@ -1117,11 +1202,12 @@ void EnochSoloProcessor::setParam (const char* id, float value)
 void EnochSoloProcessor::applyPreset (int i)
 {
     if (i < 0 || i >= numPresets()) return;
-    currentPreset = i;
+    currentPreset = i; presetChosen = true;
     const auto& pr = kPresets[i];
     int artistIdx = 0;
     const auto& idx = stylesFor (pr.inst);
     for (size_t k = 0; k < idx.size(); ++k) if (allStyles()[(size_t) idx[k]].name == pr.artist) artistIdx = (int) k;
+    pushUndo();
     loadingState = true;                       // set everything first, then regenerate once
     barChords.clear();
     setParam ("inst", (float) pr.inst); setParam ("artist", (float) artistIdx); setParam ("genre", (float) pr.genre);
@@ -1130,17 +1216,17 @@ void EnochSoloProcessor::applyPreset (int i)
     setParam ("mode", (float) pr.mode); setParam ("space", 0.5f); setParam ("repeat", 0.5f); setParam ("busy", pr.busy); setParam ("feel", (float) pr.feel);
     barBusy.clear(); barSpeed.clear();
     loadingState = false;
-    chordText = juce::String();
-    needRegen = true; timerCallback();
-    tryAnother();
+    chordText = juce::String(); chordStatus = juce::String();
+    needRegen = false; needFinalize = false; clearBarChordsPending = false;
+    regenerate (true, true);
 }
 
 void EnochSoloProcessor::timerCallback()
 {
     // v3.5: work that parameter changes asked for, done on our own timer (never inside a host call)
-    if (clearBarChordsPending.exchange (false)) barChords.clear();
+    if (clearBarChordsPending.exchange (false)) { pushAutoUndo(); barChords.clear(); }
     if (libraryResetPending.exchange (false)) setParam ("library", 1.f);
-    if (lastTr && (std::abs (getF (apvts, "trClean") - lastTrClean) > 1.0e-4f || getB (apvts, "trGhosts") != lastTrGhosts)) { juce::String m; installTranscription (m); if (m.isNotEmpty()) lastTrMessage = m, ++trVersion; lastTrClean = getF (apvts, "trClean"); lastTrGhosts = getB (apvts, "trGhosts"); }
+    if (lastTr && (std::abs (getF (apvts, "trClean") - lastTrClean) > 1.0e-4f || getB (apvts, "trGhosts") != lastTrGhosts)) { pushAutoUndo(); juce::String m; installTranscription (m); if (m.isNotEmpty()) lastTrMessage = m, ++trVersion; lastTrClean = getF (apvts, "trClean"); lastTrGhosts = getB (apvts, "trGhosts"); }
     if (auditionNote >= 0 && ! auditionHeld && (juce::int32) (juce::Time::getMillisecondCounter() - auditionOffAt) >= 0)
     {
         auditionState.noteOff (1, auditionNote, 0.f);
@@ -1148,7 +1234,25 @@ void EnochSoloProcessor::timerCallback()
     }
     // host tempo / time signature changes
     const int ts = getI (apvts, "ts");
-    if (ts == 0 && (hostNum.load() != lastTsNum || hostDen.load() != lastTsDen)) needRegen = true;
+    // v3.16: Auto follows the project's time signature once it has held still (half a second, 4 seconds while playing: a single 2/4 bar
+    // in the song no longer rewrites the take while it plays), and never over notes you edited by hand
+    if (ts == 0 && (hostNum.load() != lastTsNum || hostDen.load() != lastTsDen))
+    {
+        const auto now = juce::Time::getMillisecondCounter();
+        if (hostNum.load() != sigNum || hostDen.load() != sigDen) { sigNum = hostNum.load(); sigDen = hostDen.load(); sigSince = now; }
+        if (restoredOldTake)
+        {
+            // a project saved before v3.16 did not store its time signature: its notes are kept, only the bar lines are laid out again
+            restoredOldTake = false;
+            Settings s = currentSettings(); Pattern q = Generator::makeShell (s);
+            q.raw = master.raw; q.nextId = master.nextId; q.userPts = master.userPts; q.userRegions = master.userRegions; q.phraseCuts = master.phraseCuts;
+            Generator::finalize (q, s); master = std::move (q); publishMaster();
+        }
+        else if (! handEdited && now - sigSince >= (hostPlaying.load() ? 4000u : 500u)) needRegen = true;
+    }
+    if (lisDone.load() && lisState.load() == LS_Hearing) finishListening();      // v3.16 LISTEN
+    if (lisState.load() == LS_Idle || lisState.load() >= LS_Thinking) pollBand();   // v3.16 BAND LINK
+    if (const int pg = pendingProgram.exchange (-1); pg >= 0 && pg != currentPreset) applyPreset (pg);
     if (std::abs (hostBpm.load() - lastBpmUsed) > 0.5) needFinalize = true;
     {   // v3.9: switching the sound source to / from EXTERNAL turns the key-switches in the MIDI on / off
         auto* sp = srcParams[(size_t) curSlot()];
@@ -1159,6 +1263,7 @@ void EnochSoloProcessor::timerCallback()
     if (needRegen.exchange (false))
     {
         needFinalize = false;
+        pushAutoUndo();
         regenerate (false, false);
         if (! history.empty() && histIndex >= 0) history[(size_t) histIndex] = { seed, hSeed };
     }
@@ -1167,11 +1272,12 @@ void EnochSoloProcessor::timerCallback()
 
     // v3.8: publish this take's notes for the other Enoch plugin's ghost notes (at most twice a second, only when they changed)
     if (auto sn = getSnapshot())
-        if (sn->number != lastSharedNumber && juce::Time::getMillisecondCounter() - lastShareWrite > 500)
+        if ((sn->number != lastSharedNumber || getI (apvts, "startBar") != lastSharedStart) && juce::Time::getMillisecondCounter() - lastShareWrite > 500)
         {
-            lastSharedNumber = sn->number; lastShareWrite = juce::Time::getMillisecondCounter();
+            lastSharedNumber = sn->number; lastSharedStart = getI (apvts, "startBar"); lastShareWrite = juce::Time::getMillisecondCounter();
             enochx::GhostSet g; g.plugin = JucePlugin_Name; g.id = instanceId; g.barBeats = sn->pattern.barBeats; g.lengthBeats = sn->lengthBeats;
             for (auto& n : sn->pattern.raw) if (! n.mute && n.track != 2) g.notes.push_back ({ n.start, n.length, n.pitch, n.track });
+            fillShareHarmony (g);
             enochx::publishShare (g);
         }
 }
@@ -1188,6 +1294,7 @@ bool EnochSoloProcessor::starCurrentTake (const juce::String& name, juce::String
     fv.bars = sn->pattern.bars; fv.inst = sn->pattern.s.instrument; fv.notes = sn->pattern.raw;
     favs.insert (favs.begin(), fv);
     if (! enochx::saveFavourites (JucePlugin_Name, favs)) { message = "Could not write " + enochx::favFile (JucePlugin_Name).getFullPathName(); return false; }
+    learnTaste (2.0);                       // v3.16: a take you star says the most about what you like
     message = "Kept as a favourite: " + fv.name;
     return true;
 }
@@ -1223,6 +1330,7 @@ bool EnochSoloProcessor::deleteFavourite (int index)
 
 void EnochSoloProcessor::setChordText (const juce::String& t)
 {
+    if (t.trim() != chordText) pushUndo();
     chordText = t.trim();
     std::vector<ParsedChord> pc; std::string err;
     const bool ok = chordText.isNotEmpty() && parseChordText (chordText.toStdString(), pc, err);
@@ -1236,14 +1344,13 @@ void EnochSoloProcessor::setChordText (const juce::String& t)
             prm->setValueNotifyingHost (prm->convertTo0to1 (2.0f));
             prm->endChangeGesture();
         }
-    needRegen = true;
-    timerCallback();
+    regenerateNow();
 }
 
-void EnochSoloProcessor::tryAnother()
+void EnochSoloProcessor::tryAnother (bool undoStep)
 {
     needRegen = false; needFinalize = false;
-    pushUndo();
+    if (undoStep) pushUndo();
     // v3.7: TRY ANOTHER can keep the rhythm, the notes or the articulations of the current take
     const bool kr = getB (apvts, "keepRhythm"), kn = getB (apvts, "keepNotes"), ka = getB (apvts, "keepArts");
     const Pattern old = master;
@@ -1276,9 +1383,14 @@ void EnochSoloProcessor::applyKeeps (const Pattern& old, bool keepRhythm, bool k
     }
     std::vector<Note> raw;
     for (auto& x : master.raw) if (! (x.track == 0 && ! x.mute)) raw.push_back (x);
-    for (auto x : res) { x.id = master.nextId++; raw.push_back (x); }
+    for (auto x : res)
+    {
+        if (x.start >= master.lengthBeats - 1e-6) continue;                  // v3.16: the old take was longer
+        x.length = std::max (0.05, std::min (x.length, master.lengthBeats - x.start));
+        x.id = master.nextId++; raw.push_back (x);
+    }
     std::stable_sort (raw.begin(), raw.end(), [] (const Note& a, const Note& b) { return a.start < b.start; });
-    master.raw = std::move (raw);
+    master.raw = std::move (raw); handEdited = true;
     applyBarLocks (master, true);
     Settings s = editSettings(); s.barChords = master.s.barChords;
     Generator::finalize (master, s);
@@ -1299,9 +1411,10 @@ void EnochSoloProcessor::useTappedRhythm (const std::vector<TapHit>& hits, doubl
         prof->notes.push_back (r);
     }
     prof->lengthSec = prof->notes.back().t + prof->notes.back().dur;
+    pushUndo();
     refProfile = prof;
     if (getF (apvts, "refAmount") < 0.85f) setParam ("refAmount", 0.9f);
-    tryAnother();
+    tryAnother (false);
 }
 
 void EnochSoloProcessor::historyBack()
@@ -1521,7 +1634,7 @@ void EnochSoloProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
 {
     juce::ScopedNoDenormals noDenormals;
     const int n = buffer.getNumSamples();
-    lastBlock.store (n);
+    lastBlock.store (n); bypassReleased = false;
     // v3.14.1: the side-chain (an external instrument's audio, for Measure) is read before the output is cleared: they share the buffer
     {
         bool got = false;
@@ -1564,6 +1677,7 @@ void EnochSoloProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
         }
     hostPlaying = playing;
     bpm = juce::jlimit (20.0, 400.0, bpm);
+    runListen (midi, n, playing, ppq, bpm);         // v3.16
 
     // ---------------------------------------------------------------- player configuration
     const int inst = getI (apvts, "inst");
@@ -1584,11 +1698,15 @@ void EnochSoloProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
     }
     player.setKeySwitches (getI (apvts, "ksBase"), getI (apvts, "bendRange"));
     {
-        const auto& ll = getLibraries (inst);
-        const int li = getI (apvts, "library");
-        const enochsolo::Library* lp = (li > 0 && li < (int) ll.size()) ? ll[(size_t) li].get() : nullptr;
-        if (lp != lastLibPtr || inst != lastLibInst || getI (apvts, "ksBase") != lastLibBase)
-        { player.configureKeySwitches (lp, inst, getI (apvts, "ksBase")); lastLibPtr = lp; lastLibInst = inst; lastLibBase = getI (apvts, "ksBase"); }
+        const juce::SpinLock::ScopedTryLockType lk (libLock);      // v3.16: never while the profiles are being reloaded
+        if (lk.isLocked())
+        {
+            const auto& ll = getLibraries (inst);
+            const int li = getI (apvts, "library");
+            const enochsolo::Library* lp = (li > 0 && li < (int) ll.size()) ? ll[(size_t) li].get() : nullptr;
+            if (lp != lastLibPtr || inst != lastLibInst || getI (apvts, "ksBase") != lastLibBase)
+            { player.configureKeySwitches (lp, inst, getI (apvts, "ksBase")); lastLibPtr = lp; lastLibInst = inst; lastLibBase = getI (apvts, "ksBase"); }
+        }
     }
     {
         enochsolo::snd::Engine::LogCtl lc;
@@ -1623,9 +1741,9 @@ void EnochSoloProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
         enochsolo::snd::Engine::ModCtl mc;
         for (int k = 0; k < 4; ++k)
         {
-            const juce::String n (k + 1);
-            mc.slot[(size_t) k].src = getI (apvts, ("mm" + n + "Src").toRawUTF8()); mc.slot[(size_t) k].dst = getI (apvts, ("mm" + n + "Dst").toRawUTF8());
-            mc.slot[(size_t) k].amt = getF (apvts, ("mm" + n + "Amt").toRawUTF8()) / 100.f;
+            static const char* const mmId[4][3] = { { "mm1Src", "mm1Dst", "mm1Amt" }, { "mm2Src", "mm2Dst", "mm2Amt" }, { "mm3Src", "mm3Dst", "mm3Amt" }, { "mm4Src", "mm4Dst", "mm4Amt" } };
+            mc.slot[(size_t) k].src = getI (apvts, mmId[k][0]); mc.slot[(size_t) k].dst = getI (apvts, mmId[k][1]);      // v3.16: no memory is allocated here
+            mc.slot[(size_t) k].amt = getF (apvts, mmId[k][2]) / 100.f;
         }
         mc.lfo1Hz = getF (apvts, "lfo1Rate"); mc.lfo2Hz = getF (apvts, "lfo2Rate");
         mc.fx = getI (apvts, "fxMode"); mc.fxAmt = getF (apvts, "fxAmt") / 100.f;
@@ -1982,14 +2100,16 @@ juce::AudioProcessorEditor* EnochSoloProcessor::createEditor() { return new Enoc
 void EnochSoloProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
     auto state = apvts.copyState();
+    // v3.16: the parameter tree still carries what the project held when it was opened: anything cleared since must not be saved again
+    for (auto* id : { "refName", "refBpm", "refPhase", "refLen", "refMidi", "refNotes", "grvName", "grvBpm", "grvPhase", "grvLen", "grvMidi", "grvNotes", "libraryName" }) state.removeProperty (id, nullptr);
     state.setProperty ("seed", juce::String ((juce::int64) seed), nullptr);
     state.setProperty ("hSeed", juce::String ((juce::int64) hSeed), nullptr);
     juce::StringArray hist;
-    for (auto& h : history) hist.add (juce::String ((juce::int64) h.first) + ":" + juce::String ((juce::int64) h.second));
+    for (auto& h : history) { auto it = chordSeedOf.find (h.first); hist.add (juce::String ((juce::int64) h.first) + ":" + juce::String ((juce::int64) h.second) + (it != chordSeedOf.end() ? ":" + juce::String ((juce::int64) it->second) : juce::String())); }
     state.setProperty ("history", hist.joinIntoString (","), nullptr);
     state.setProperty ("histIndex", histIndex, nullptr);
     state.setProperty ("chords", chordText, nullptr);
-    state.setProperty ("preset", currentPreset, nullptr);
+    state.setProperty ("preset", currentPreset, nullptr); state.setProperty ("presetChosen", presetChosen, nullptr);
     { auto old = state.getChildWithName ("ROUTES"); if (old.isValid()) state.removeChild (old, nullptr); state.appendChild (routesToTree(), nullptr); }
     if (auto lib = currentLibrary()) state.setProperty ("libraryName", juce::String (lib->name), nullptr);
     if (auto snap = getSnapshot())
@@ -1997,13 +2117,21 @@ void EnochSoloProcessor::getStateInformation (juce::MemoryBlock& dest)
         // the notes themselves (so piano-roll edits survive saving the project) and the per-bar chords
         juce::String notes;
         for (auto& n : snap->pattern.raw)
-            notes << n.id << ',' << juce::String (n.start, 5) << ',' << juce::String (n.length, 5) << ',' << n.pitch << ',' << n.vel << ',' << n.art << ','
-                  << n.track << ',' << n.voice << ',' << juce::String (n.weight, 3) << ',' << n.bend << ',' << (n.vib ? 1 : 0) << ',' << (n.mute ? 1 : 0) << ',' << n.role << ',' << ((n.ksManual ? 1 : 0) | (n.keyPlayed ? 2 : 0)) << ';';
+            notes << n.id << ',' << juce::String (n.start, 8) << ',' << juce::String (n.length, 8) << ',' << n.pitch << ',' << n.vel << ',' << n.art << ','
+                  << n.track << ',' << n.voice << ',' << juce::String (n.weight, 5) << ',' << n.bend << ',' << (n.vib ? 1 : 0) << ',' << (n.mute ? 1 : 0) << ',' << n.role << ',' << ((n.ksManual ? 1 : 0) | (n.keyPlayed ? 2 : 0)) << ',' << n.why << ',' << n.trans << ';';
         state.setProperty ("notes", notes, nullptr);
         state.setProperty ("notesNextId", snap->pattern.nextId, nullptr);
         state.setProperty ("notesCleared", snap->pattern.raw.empty(), nullptr);
         state.setProperty ("notesBars", snap->pattern.bars, nullptr);
         state.setProperty ("notesInst", snap->pattern.s.instrument, nullptr);
+        state.setProperty ("takeNum", snap->pattern.s.tsNum, nullptr); state.setProperty ("takeDen", snap->pattern.s.tsDen, nullptr);      // v3.16
+        state.setProperty ("takeBpm", snap->pattern.s.bpm, nullptr);
+        state.setProperty ("takeSeed", juce::String ((juce::int64) snap->pattern.s.seed), nullptr); state.setProperty ("chordSeed", juce::String ((juce::int64) snap->pattern.s.chordSeed), nullptr);
+        state.setProperty ("handEdited", handEdited, nullptr);
+        juce::String pc, pl;
+        for (double c : snap->pattern.phraseCuts) pc << juce::String (c, 8) << ';';
+        for (auto& r : phraseLocks) pl << juce::String (r.first, 8) << ':' << juce::String (r.second, 8) << ';';
+        state.setProperty ("phraseCuts", pc, nullptr); state.setProperty ("phraseLocks", pl, nullptr);
         juce::String cp, cr;
         for (auto& c : snap->pattern.userPts) cp << c.lane << ':' << juce::String (c.t, 5) << ':' << c.value << ';';
         for (auto& r : snap->pattern.userRegions) cr << r.lane << ':' << juce::String (r.t0, 5) << ':' << juce::String (r.t1, 5) << ';';
@@ -2125,7 +2253,8 @@ void EnochSoloProcessor::setStateInformation (const void* data, int size)
     for (auto& tok : juce::StringArray::fromTokens (vt.getProperty ("history").toString(), ",", ""))
     {
         auto parts = juce::StringArray::fromTokens (tok, ":", "");
-        if (parts.size() == 2) history.push_back ({ (uint64_t) parts[0].getLargeIntValue(), (uint64_t) parts[1].getLargeIntValue() });
+        if (parts.size() == 3) chordSeedOf[(uint64_t) parts[0].getLargeIntValue()] = (uint64_t) parts[2].getLargeIntValue();
+        if (parts.size() == 2 || parts.size() == 3) history.push_back ({ (uint64_t) parts[0].getLargeIntValue(), (uint64_t) parts[1].getLargeIntValue() });
     }
     chordText = vt.getProperty ("chords").toString();
     chordStatus = juce::String();
@@ -2167,7 +2296,7 @@ void EnochSoloProcessor::setStateInformation (const void* data, int size)
     }
     histIndex = juce::jlimit (-1, (int) history.size() - 1, (int) vt.getProperty ("histIndex", (int) history.size() - 1));
     if (history.empty()) { history.push_back ({ seed, hSeed }); histIndex = 0; }
-    currentPreset = juce::jlimit (0, std::max (0, numPresets() - 1), (int) vt.getProperty ("preset", 0));
+    currentPreset = juce::jlimit (0, std::max (0, numPresets() - 1), (int) vt.getProperty ("preset", 0)); presetChosen = (bool) vt.getProperty ("presetChosen", currentPreset > 0);
 
     barChords.clear();
     for (auto& tok : juce::StringArray::fromTokens (vt.getProperty ("barChords").toString(), ",", ""))
@@ -2227,6 +2356,15 @@ void EnochSoloProcessor::setStateInformation (const void* data, int size)
     followView = (bool) vt.getProperty ("followView", true); ghostView = (bool) vt.getProperty ("ghostView", true);   // v3.8
     setUiState (vt.getProperty ("uiState").toString());   // v3.9
     undoStack.clear(); redoStack.clear();
+    phraseCuts.clear(); phraseLocks.clear();                     // v3.16: your splits and phrase locks belong to the project
+    for (auto& tok : juce::StringArray::fromTokens (vt.getProperty ("phraseCuts").toString(), ";", "")) if (tok.isNotEmpty()) phraseCuts.push_back (tok.getDoubleValue());
+    for (auto& tok : juce::StringArray::fromTokens (vt.getProperty ("phraseLocks").toString(), ";", ""))
+    { auto f = juce::StringArray::fromTokens (tok, ":", ""); if (f.size() == 2) phraseLocks.push_back ({ f[0].getDoubleValue(), f[1].getDoubleValue() }); }
+    // the project's time signature and tempo as they were, until the DAW says otherwise (Auto used to assume 4/4 here and rewrote the notes)
+    const bool knowsSig = vt.hasProperty ("takeNum");
+    if (knowsSig && getI (apvts, "ts") == 0) { hostNum = juce::jlimit (1, 32, (int) vt.getProperty ("takeNum", 4)); hostDen = juce::jlimit (1, 32, (int) vt.getProperty ("takeDen", 4)); }
+    if (const double tb = (double) vt.getProperty ("takeBpm", 0.0); tb >= 20.0 && tb <= 400.0) hostBpm = tb;
+    needFinalize = false; clearBarChordsPending = false; pendingProgram = -1;
 
     // restore the exact notes (including edits) when they were saved
     const juce::String notes = vt.getProperty ("notes").toString();
@@ -2234,6 +2372,8 @@ void EnochSoloProcessor::setStateInformation (const void* data, int size)
     if (notes.isNotEmpty() || (bool) vt.getProperty ("notesCleared", false))
     {
         Settings s = currentSettings();
+        if (vt.hasProperty ("takeSeed")) s.seed = (uint64_t) vt.getProperty ("takeSeed").toString().getLargeIntValue();
+        s.chordSeed = (uint64_t) vt.getProperty ("chordSeed", "0").toString().getLargeIntValue();
         Pattern p = Generator::makeShell (s);
         std::vector<Note> raw;
         for (auto& tok : juce::StringArray::fromTokens (notes, ";", ""))
@@ -2247,6 +2387,7 @@ void EnochSoloProcessor::setStateInformation (const void* data, int size)
             n.mute = f.size() > 11 && f[11].getIntValue() != 0;
             n.role = f.size() > 12 ? f[12].getIntValue() : 0;
             { const int kf = f.size() > 13 ? f[13].getIntValue() : 0; n.ksManual = (kf & 1) != 0; n.keyPlayed = (kf & 2) != 0; }   // v2.12
+            n.why = f.size() > 14 ? f[14].getIntValue() : 0; n.trans = f.size() > 15 ? f[15].getIntValue() : -1;
             raw.push_back (n);
         }
         const bool cleared = (bool) vt.getProperty ("notesCleared", false);     // v3.1: a roll you cleared on purpose stays blank
@@ -2268,7 +2409,8 @@ void EnochSoloProcessor::setStateInformation (const void* data, int size)
             std::stable_sort (p.raw.begin(), p.raw.end(), [] (const Note& a, const Note& b) { return a.start < b.start; });
             Generator::finalize (p, s);
             master = std::move (p);
-            if (! lockedBars.empty()) { applyBarLocks (master, true); Generator::finalize (master, s); }   // v3.4: locked bars come back exact
+            refreshLockedBars();       // v3.16: the notes above are exact, the locks take them (they used to be written back without their hand-made key-switches)
+            restoredOldTake = ! knowsSig; handEdited = (bool) vt.getProperty ("handEdited", false); shownParams = genParams();
             publishMaster();
             needRegen = false;
         }
@@ -2342,17 +2484,18 @@ bool EnochSoloProcessor::loadReference (const juce::File& f, juce::String& messa
         message = "I could not find a clear melody or rhythm in that file. A recording of one instrument playing a bass line works best.";
         return false;
     }
+    pushUndo();
     refProfile = prof;
     message = juce::String();
-    tryAnother();
+    tryAnother (false);
     return true;
 }
 
 void EnochSoloProcessor::clearReference()
 {
+    pushUndo();
     refProfile.reset();
-    needRegen = true;
-    timerCallback();
+    regenerateNow();
 }
 
 juce::String EnochSoloProcessor::referenceName() const { return refProfile ? juce::String (refProfile->name) : juce::String(); }
@@ -2449,17 +2592,18 @@ bool EnochSoloProcessor::loadGroove (const juce::File& f, juce::String& message)
         prof = std::make_shared<RefProfile> (analyseAudio (mono, sr, f.getFileName().toStdString()));
     }
     if (! prof || ! prof->valid()) { message = "I could not find a clear beat in that file. A drum, percussion or bass loop works best."; return false; }
+    pushUndo();
     grooveProfile = prof;
     message = juce::String();
-    tryAnother();
+    tryAnother (false);
     return true;
 }
 
 void EnochSoloProcessor::clearGroove()
 {
+    pushUndo();
     grooveProfile.reset();
-    needRegen = true;
-    timerCallback();
+    regenerateNow();
 }
 
 juce::File EnochSoloProcessor::librariesFolder()
@@ -2469,20 +2613,25 @@ juce::File EnochSoloProcessor::librariesFolder()
 
 void EnochSoloProcessor::loadLibraries()
 {
-    for (int i = 0; i < I_Count; ++i) libLists[i] = builtinLibraries (i);
+    // v3.16: built aside and swapped in under a lock; the replaced profiles are kept until the plugin closes, because the audio thread may
+    // still be reading one (saving a profile while the DAW played could crash)
+    std::vector<std::shared_ptr<const enochsolo::Library>> fresh[I_Count];
+    for (int i = 0; i < I_Count; ++i) fresh[i] = builtinLibraries (i);
     libReport = juce::String();
     const auto dir = librariesFolder();
-    if (! dir.isDirectory()) return;
-    for (auto& f : dir.findChildFiles (juce::File::findFiles, false, "*.enochlib"))
-    {
-        Library l; std::string err;
-        if (parseLibraryText (f.loadFileAsString().toStdString(), l, err))
+    if (dir.isDirectory())
+        for (auto& f : dir.findChildFiles (juce::File::findFiles, false, "*.enochlib"))
         {
-            if (l.name.empty()) continue;
-            if (libLists[l.inst].size() < 64) libLists[l.inst].push_back (std::make_shared<const Library> (std::move (l)));
+            Library l; std::string err;
+            if (parseLibraryText (f.loadFileAsString().toStdString(), l, err))
+            {
+                if (l.name.empty()) continue;
+                if (fresh[l.inst].size() < 64) fresh[l.inst].push_back (std::make_shared<const Library> (std::move (l)));
+            }
+            else libReport << f.getFileName() << ": " << juce::String (err) << "\n";
         }
-        else libReport << f.getFileName() << ": " << juce::String (err) << "\n";
-    }
+    const juce::SpinLock::ScopedLockType lk (libLock);
+    for (int i = 0; i < I_Count; ++i) { for (auto& l : libLists[i]) oldLibs.push_back (l); libLists[i] = std::move (fresh[i]); }
 }
 
 std::shared_ptr<const enochsolo::Library> EnochSoloProcessor::currentLibrary() const
@@ -2701,14 +2850,14 @@ bool EnochSoloProcessor::detectChords (const juce::File& f, juce::String& messag
         if (! readMidiNotes (f, false, raw, message)) return false;
         std::vector<ChordNote> notes;
         for (auto& t : raw) notes.push_back ({ std::get<0> (t), std::get<1> (t), std::get<2> (t), std::get<3> (t) });
-        r = detectChordsFromNotes (notes, barBeats, 32);
+        r = detectChordsFromNotes (notes, barBeats, 128);
     }
     else
     {
         std::vector<float> mono; double sr = 0;
         const double bpm = hostBpm.load() > 20.0 ? hostBpm.load() : 120.0;
-        if (! readAudioMono (f, 33.0 * barBeats * 60.0 / bpm, mono, sr, message)) return false;
-        r = detectChordsFromAudio (mono, sr, bpm, barBeats, 32);
+        if (! readAudioMono (f, 129.0 * barBeats * 60.0 / bpm, mono, sr, message)) return false;
+        r = detectChordsFromAudio (mono, sr, bpm, barBeats, 128);
     }
     if (! r.ok) { message = juce::String (r.error); return false; }
 
@@ -2716,6 +2865,7 @@ bool EnochSoloProcessor::detectChords (const juce::File& f, juce::String& messag
     int lenIdx = kNumBarValues - 1;
     for (int i = 0; i < kNumBarValues; ++i) if (kBarValues[i] >= r.bars) { lenIdx = i; break; }
     const int bars = kBarValues[lenIdx];
+    pushUndo();
     loadingState = true;
     setParam ("key", (float) r.keyRoot);
     setParam ("scale", (float) (r.minor ? SC_Minor : SC_Major));
@@ -2727,7 +2877,6 @@ bool EnochSoloProcessor::detectChords (const juce::File& f, juce::String& messag
     phraseLocks.clear(); phraseCuts.clear();
     chordStatus = juce::String();
     needRegen = false; needFinalize = false;
-    pushUndo();
     regenerate (true, true);
     message = juce::String (r.text) + "   (key " + kNoteNames[r.keyRoot] + (r.minor ? " minor" : " major") + ", " + juce::String (r.bars) + " bars"
               + (r.bars < bars ? ", repeated to fill " + juce::String (bars) : juce::String()) + ")";
@@ -2745,8 +2894,8 @@ bool EnochSoloProcessor::transcribeAudio (const juce::File& f, juce::String& mes
     o.firstNoteIsBarOne = trAnchor == 1;
     TranscribeResult r = transcribeBass (mono, sr, o);
     if (! r.ok || r.notes.empty()) { message = juce::String (r.error.empty() ? std::string ("No notes found in that recording.") : r.error); return false; }
-    lastTr = std::make_shared<TranscribeResult> (std::move (r));
     pushUndo();
+    lastTr = std::make_shared<TranscribeResult> (std::move (r));
     return installTranscription (message);
 }
 
@@ -2840,7 +2989,7 @@ bool EnochSoloProcessor::installTranscription (juce::String& message)
     std::stable_sort (p.raw.begin(), p.raw.end(), [] (const Note& a, const Note& b) { return a.start < b.start; });
     needRegen = false; needFinalize = false;
     Generator::finalize (p, s);
-    master = std::move (p);
+    master = std::move (p); shownParams = genParams(); handEdited = true;      // v3.16: a recording you transcribed is yours: nothing rewrites it on its own
     publishMaster();
 
     int ghostCount = 0; for (auto& n : notes) if (n.art == A_Ghost) ++ghostCount;
@@ -3133,7 +3282,9 @@ int EnochSoloProcessor::sectionAt (int bar) const
 
 void EnochSoloProcessor::setSection (int bar0, int bar1, int section)
 {
+    pushUndo();                                   // v2.16: a section change is one undo step
     const int bars = juce::jmax (1, master.bars);
+    std::vector<int> before; for (int b = 0; b < bars; ++b) before.push_back (sectionAt (b));
     bar0 = juce::jlimit (0, bars - 1, bar0); bar1 = juce::jlimit (bar0, bars - 1, bar1);
     if ((int) barSection.size() < bars) barSection.resize ((size_t) bars, -1);
     // a label covers the bars you selected; the bar after them carries on with what it was before
@@ -3141,7 +3292,24 @@ void EnochSoloProcessor::setSection (int bar0, int bar1, int section)
     for (int b = bar0; b <= bar1; ++b) barSection[(size_t) b] = b == bar0 ? section : -1;
     if (section < 0) for (int b = bar0; b <= bar1; ++b) barSection[(size_t) b] = -1;
     if (after >= 0 && bar1 + 1 < bars && barSection[(size_t) bar1 + 1] < 0 && sectionAt (bar1 + 1) != after) barSection[(size_t) bar1 + 1] = after;
-    regenerate (false, true);
+    if (! handEdited) { regenerate (false, false); return; }
+    // v2.16: notes you edited are kept: only the bars whose section changed (and the bar that leads into them) are written again
+    LockRanges keep; const double bb = juce::jmax (0.5, master.barBeats);
+    for (int b = 0; b < bars; ++b)
+    {
+        const bool changed = sectionAt (b) != before[(size_t) b] || (b + 1 < bars && sectionAt (b + 1) != before[(size_t) b + 1]);
+        if (! changed) keep.push_back ({ b * bb, (b + 1) * bb });
+    }
+    for (auto& r : phraseLocks) keep.push_back (r);
+    Settings s = editSettings(); s.barChords = barChords;
+    const Pattern old = master;
+    Pattern np = Generator::generate (s);
+    mergeLocked (np, old, keep);
+    np.userPts = old.userPts; np.userRegions = old.userRegions;
+    master = std::move (np);
+    applyBarLocks (master, true);
+    Generator::finalize (master, s);
+    publishMaster();
 }
 
 std::pair<double, double> EnochSoloProcessor::transitionRange (int bar) const
@@ -3203,3 +3371,5 @@ void EnochSoloProcessor::rerollTransition (int bar)
     for (auto n : np.raw) if (n.track == 0 && n.start >= w0 - 1e-6 && n.start < w1 - 1e-6) { n.id = master.nextId++; raw.push_back (n); }
     commitRaw (std::move (raw));
 }
+
+#include "Brain.h"

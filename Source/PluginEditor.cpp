@@ -135,7 +135,7 @@ void DragPad::mouseDrag (const juce::MouseEvent& e)
     if (dragging || e.getDistanceFromDragStart() < 6) return;
     if (! file.existsAsFile()) file = proc.writeMidiToTemp();
     if (! file.existsAsFile()) return;
-    dragging = true;
+    dragging = true; proc.learnTaste (1.0);          // v3.16: a take you take into the song is a take you like
     juce::DragAndDropContainer::performExternalDragDropOfFiles ({ file.getFullPathName() }, false, this, [this] { dragging = false; });
 }
 
@@ -259,7 +259,8 @@ EnochSoloEditor::EnochSoloEditor (EnochSoloProcessor& p)
     addAndMakeVisible (artist);
 
     for (int i = 0; i < EnochSoloProcessor::numPresets(); ++i) presetBox.addItem (EnochSoloProcessor::presetName (i), i + 1);
-    presetBox.setSelectedItemIndex (juce::jmax (0, proc.getCurrentProgram()), juce::dontSendNotification);
+    presetBox.setTextWhenNothingSelected ("Choose a preset...");
+    if (proc.presetChosen) presetBox.setSelectedItemIndex (juce::jmax (0, proc.getCurrentProgram()), juce::dontSendNotification);
     presetBox.onChange = [this] { if (! updatingUi) proc.applyPreset (presetBox.getSelectedItemIndex()); };
     presetBox.setTooltip ("One-click starting points: instrument + style + genre + feel");
     addAndMakeVisible (presetBox);
@@ -430,13 +431,16 @@ EnochSoloEditor::EnochSoloEditor (EnochSoloProcessor& p)
     // v3.7: OUTPUT drawer, TAP RHYTHM drawer, TRY ANOTHER options
     outPanel.paintPlate = feelPanel.paintPlate; addChildComponent (outPanel);
     tapPanel.paintPlate = feelPanel.paintPlate; addChildComponent (tapPanel);
+    brainPanel.paintPlate = feelPanel.paintPlate; addChildComponent (brainPanel);
+    brainPanel.onPickBar = [this] (int b) { roll.selectBars (b, b); };
+    brainPanel.onMessage = [this] (const juce::String& m) { styleMsg = m; };
     auto closeStd = [this] { advanced = false; advBtn.setToggleState (false, juce::dontSendNotification); feelOpen = false; feelBtn.setToggleState (false, juce::dontSendNotification); routeOpen = false; routeBtn.setToggleState (false, juce::dontSendNotification); logOpen = false; ldBtn.setToggleState (false, juce::dontSendNotification); };
     outBtn.setClickingTogglesState (true);
     outBtn.setTooltip ("Master volume, part levels, compressor, Safe Output limiter and the meter of the built-in sound. Shows CLIP if the sound reached 0 dB");
-    outBtn.onClick = [this, closeStd] { outOpen = outBtn.getToggleState(); if (outOpen) { closeStd(); tapOpen = false; tapBtn.setToggleState (false, juce::dontSendNotification); } resized(); };
+    outBtn.onClick = [this, closeStd] { outOpen = outBtn.getToggleState(); if (outOpen) { closeStd(); brainOpen = false; brainBtn.setToggleState (false, juce::dontSendNotification); tapOpen = false; tapBtn.setToggleState (false, juce::dontSendNotification); } resized(); };
     tapBtn.setClickingTogglesState (true);
     tapBtn.setTooltip ("TAP RHYTHM: tap a rhythm (mouse, computer keys or MIDI keyboard) and have the take written on it");
-    tapBtn.onClick = [this, closeStd] { tapOpen = tapBtn.getToggleState(); if (tapOpen) { closeStd(); outOpen = false; outBtn.setToggleState (false, juce::dontSendNotification); } resized(); };
+    tapBtn.onClick = [this, closeStd] { tapOpen = tapBtn.getToggleState(); if (tapOpen) { closeStd(); brainOpen = false; brainBtn.setToggleState (false, juce::dontSendNotification); outOpen = false; outBtn.setToggleState (false, juce::dontSendNotification); } resized(); };
     tryOpts.setTooltip ("TRY ANOTHER options: keep the rhythm, the notes or the articulations of the current take; earlier takes");
     tryOpts.onClick = [this]
     {
@@ -477,6 +481,15 @@ EnochSoloEditor::EnochSoloEditor (EnochSoloProcessor& p)
         });
     };
     for (auto* b : { &outBtn, &tapBtn, &tryOpts }) addAndMakeVisible (*b);
+    // v3.16 ENOCH BRAIN
+    brainBtn.setClickingTogglesState (true);
+    brainBtn.setTooltip ("ENOCH BRAIN: listen to your song and learn it, play as one band with the other Enoch, and the coach's score of this take");
+    brainBtn.onClick = [this, closeStd] { brainOpen = brainBtn.getToggleState(); if (brainOpen) { closeStd(); outOpen = false; outBtn.setToggleState (false, juce::dontSendNotification); tapOpen = false; tapBtn.setToggleState (false, juce::dontSendNotification); } resized(); };
+    listenBtn.setTooltip ("LISTEN: press it, play your song once, and Enoch learns its key, chords, groove and sections (send the song to Enoch's side-chain input)");
+    listenBtn.onClick = [this] { if (! brainOpen) { brainBtn.setToggleState (true, juce::dontSendNotification); brainBtn.onClick(); } brainPanel.toggleListen(); };
+    bestBtn.setTooltip ("BEST TAKE: writes hundreds of takes with these settings, listens to each one and keeps the best (Undo goes back)");
+    bestBtn.onClick = [this] { styleMsg = proc.bestTake(); };
+    for (auto* b : { &brainBtn, &listenBtn, &bestBtn }) addAndMakeVisible (*b);
     barSpeedBox.addItem ("Speed: follow", 1); barSpeedBox.addItem ("Speed: normal", 2); barSpeedBox.addItem ("Speed: double time", 3);
     barSpeedBox.setTooltip ("Speed of the SELECTED bars: follow the global Speed (SOUND & FEEL), normal, or double time. The bars are written again.");
     barSpeedBox.onChange = [this]
@@ -739,7 +752,7 @@ EnochSoloEditor::EnochSoloEditor (EnochSoloProcessor& p)
         auto prev = b->onClick;
         b->onClick = [this, b, prev]
         {
-            if (b->getToggleState()) { outOpen = false; outBtn.setToggleState (false, juce::dontSendNotification); tapOpen = false; tapBtn.setToggleState (false, juce::dontSendNotification); }
+            if (b->getToggleState()) { brainOpen = false; brainBtn.setToggleState (false, juce::dontSendNotification); outOpen = false; outBtn.setToggleState (false, juce::dontSendNotification); tapOpen = false; tapBtn.setToggleState (false, juce::dontSendNotification); }
             if (prev) prev();
         };
     }
@@ -1029,8 +1042,8 @@ void EnochSoloEditor::timerCallback()
     refreshKeySwitchText();
     refreshSounds();
 
-    if (presetBox.getSelectedItemIndex() != proc.getCurrentProgram())
-    { updatingUi = true; presetBox.setSelectedItemIndex (proc.getCurrentProgram(), juce::dontSendNotification); updatingUi = false; }
+    if (const int want = proc.presetChosen ? proc.getCurrentProgram() : -1; presetBox.getSelectedItemIndex() != want)       // v3.16: a new project shows no preset until you pick one
+    { updatingUi = true; presetBox.setSelectedItemIndex (want, juce::dontSendNotification); updatingUi = false; }
 
     back.setEnabled (proc.canGoBack()); fwd.setEnabled (proc.canGoForward());
     undoBtn.setEnabled (proc.canUndo()); redoBtn.setEnabled (proc.canRedo());
@@ -1062,10 +1075,17 @@ void EnochSoloEditor::timerCallback()
     const bool autoTs = proc.apvts.getRawParameterValue ("ts")->load() < 0.5f;
     juce::String st; st << juce::String (proc.getHostBpm(), 1) << " BPM  |  "
                         << (autoTs ? juce::String (proc.getHostNum()) + "/" + juce::String (proc.getHostDen()) + " (project)" : juce::String ("manual time signature"))
-                        << "\nsolo " << proc.historyPosition() << " of " << proc.historyCount();
+                        << "\ntake " << proc.historyPosition() << " of " << proc.historyCount();
     if (styleMsg.isNotEmpty()) st << "\n" << styleMsg;
     status.setText (st, juce::dontSendNotification);
 
+    {   // v3.16: the chord box shows what the project holds (a preset or Undo changed it before, and clicking away typed the old chords back in)
+        const auto ct = proc.getChordText();
+        if (ct != chordShown) { chordShown = ct; if (! chordBox.hasKeyboardFocus (true)) chordBox.setText (ct, false); }
+        const auto& ck = proc.coach(); const auto bt = ck.valid ? "BRAIN  " + juce::String (juce::roundToInt (ck.total)) : juce::String ("BRAIN"); if (brainBtn.getButtonText() != bt) brainBtn.setButtonText (bt);
+        const int ls = proc.listenState(); const bool on = ls == EnochSoloProcessor::LS_Armed || ls == EnochSoloProcessor::LS_Hearing;
+        if (listenBtn.getToggleState() != on) listenBtn.setToggleState (on, juce::dontSendNotification);
+    }
     const auto chordMsg = proc.getChordStatus();
     hint.setColour (juce::Label::textColourId, chordMsg.isNotEmpty() ? LF::red() : LF::dim());
     hint.setText (chordMsg.isNotEmpty() ? chordMsg
@@ -1108,9 +1128,10 @@ bool EnochSoloEditor::isInterestedInFileDrag (const juce::StringArray& files)
     return false;
 }
 
-void EnochSoloEditor::filesDropped (const juce::StringArray& files, int, int)
+void EnochSoloEditor::filesDropped (const juce::StringArray& files, int x, int y)
 {
     dropHover = false;
+    for (auto& f : files) if (isRefExt (juce::File (f)) && ! f.endsWithIgnoreCase (".mid") && ! f.endsWithIgnoreCase (".midi") && brainPanel.dropFile (juce::File (f), brainPanel.getLocalPoint (this, juce::Point<int> (x, y)))) { repaint(); return; }     // v3.16
     for (auto& f : files)
     {
         const juce::File file (f);
@@ -1315,7 +1336,7 @@ void EnochSoloEditor::saveMidi()
                           [this] (const juce::FileChooser& fc)
                           {
                               auto f = fc.getResult();
-                              if (f != juce::File()) { enochsolo::rememberFolder ("midiExport", f); proc.saveMidiTo (f.withFileExtension ("mid")); }
+                              if (f != juce::File()) { enochsolo::rememberFolder ("midiExport", f); if (proc.saveMidiTo (f.withFileExtension ("mid"))) { proc.learnTaste (1.0); styleMsg = "Saved " + f.withFileExtension ("mid").getFileName(); } else styleMsg = "Could not write that file: choose another folder."; }
                           });
 }
 
@@ -1656,7 +1677,11 @@ void EnochSoloEditor::layoutBody()
         }
     }
     r.removeFromTop (2);
-    chordBox.setBounds (r.removeFromTop (28).reduced (3, 0));
+    {   // v3.16: LISTEN, BEST TAKE and BRAIN share the chord row
+        auto row = r.removeFromTop (28).reduced (3, 0);
+        brainBtn.setBounds (row.removeFromRight (96).reduced (2, 0)); bestBtn.setBounds (row.removeFromRight (98).reduced (2, 0)); listenBtn.setBounds (row.removeFromRight (82).reduced (2, 0)); row.removeFromRight (4);
+        chordBox.setBounds (row);
+    }
     hint.setBounds (r.removeFromTop (20));
     r.removeFromTop (2);
     {
@@ -1797,6 +1822,8 @@ void EnochSoloEditor::layoutBody()
     if (feelOpen) { feelPanel.setBounds (r.withTrimmedTop (juce::jmax (0, r.getHeight() - 236))); feelPanel.toFront (false); }
     outPanel.setVisible (outOpen);
     if (outOpen) { outPanel.setBounds (r.withTrimmedTop (juce::jmax (0, r.getHeight() - 200))); outPanel.toFront (false); }
+    if (brainOpen) { brainPanel.setBounds (r.withTrimmedTop (juce::jmax (0, r.getHeight() - 244))); brainPanel.toFront (false); }
+    brainPanel.setVisible (brainOpen);
     tapPanel.setVisible (tapOpen);
     if (tapOpen) { tapPanel.setBounds (r.withTrimmedTop (juce::jmax (0, r.getHeight() - 220))); tapPanel.toFront (true); }
     ldPanel.setVisible (logOpen);
@@ -1814,7 +1841,7 @@ void EnochSoloEditor::layoutBody()
         // rows that slid above the top are hidden; the others stay as they were
         std::initializer_list<juce::Component*> rows = { &lArtist, &artist, &lKey, &key, &lScale, &scale, &lGenre, &genre, &lTs, &timeSig, &lBars, &bars,
             &tryAnother, &lHarmony, &harmony, &lOct, &octave, &lIntensity, &intensity, &lBusy, &busyG, &lSpace, &space, &lRepeat, &repeat,
-            &chordBox, &hint, &lLib, &libBox, &libInfo, &lSound, &soundBox, &songBtn, &lGroove, &grooveAmt, &lClean, &trClean, &trGhostsT, &lClave, &claveBox, &songInfo, &srcBar };
+            &chordBox, &brainBtn, &bestBtn, &listenBtn, &hint, &lLib, &libBox, &libInfo, &lSound, &soundBox, &songBtn, &lGroove, &grooveAmt, &lClean, &trClean, &trGhostsT, &lClave, &claveBox, &songInfo, &srcBar };
         for (auto* c : rows) if (! c->getBounds().isEmpty()) c->setVisible (c->getY() >= upperTopY - 1);
     }
 
@@ -1867,7 +1894,7 @@ void EnochSoloEditor::askFavouriteName()
 // v3.9: the piano roll's zoom, scroll, lane height, lane and tool, and the open drawer, saved with the project
 juce::String EnochSoloEditor::uiNow() const
 {
-    return roll.getViewState() + ";drawer=" + (routeOpen ? "route" : feelOpen ? "feel" : outOpen ? "out" : tapOpen ? "tap" : logOpen ? "ld" : advanced ? "adv" : "none");
+    return roll.getViewState() + ";drawer=" + (routeOpen ? "route" : feelOpen ? "feel" : outOpen ? "out" : tapOpen ? "tap" : brainOpen ? "brain" : logOpen ? "ld" : advanced ? "adv" : "none");
 }
 
 void EnochSoloEditor::restoreUi()
@@ -1882,6 +1909,7 @@ void EnochSoloEditor::restoreUi()
     else if (d == "feel") open (feelBtn);
     else if (d == "out") open (outBtn);
     else if (d == "tap") open (tapBtn);
+    else if (d == "brain") open (brainBtn);
     else if (d == "ld") open (ldBtn);
     else if (d == "adv") open (advBtn);
 }

@@ -2,7 +2,8 @@
 #include "StepCombo.h"
 #include "EnochLog.h"   // v3.6: open / close / removal log
 #include "OutputPanel.h"  // v3.7
-#include "TapPanel.h"     // v3.7   // v3.4: dropdowns that step with the arrows, keys and wheel
+#include "TapPanel.h"
+#include "BrainPanel.h"   // v3.16     // v3.7   // v3.4: dropdowns that step with the arrows, keys and wheel
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <functional>
@@ -504,6 +505,10 @@ private:
     // v3.7: OUTPUT and TAP RHYTHM drawers, TRY ANOTHER options, remembered window size, clip light on the OUTPUT button
     OutputPanel outPanel { proc };
     TapPanel tapPanel { proc };
+    // v3.16 ENOCH BRAIN: LISTEN, BAND LINK, TAKE COACH
+    BrainPanel brainPanel { proc };
+    juce::TextButton brainBtn { "BRAIN" }, listenBtn { "LISTEN" }, bestBtn { "BEST TAKE" };
+    bool brainOpen = false; juce::String chordShown;
     juce::TextButton outBtn { "OUTPUT" }, tapBtn { "TAP" }, tryOpts { "v" };
     // v3.8: Follow the playhead, ghost notes of the other Enoch plugin, loop the selection, the shortcut list, favourite takes
     juce::TextButton followBtn { "Follow" }, ghostBtn { "Ghost" }, loopSelBtn { "Loop sel." }, keysBtn { "?" };

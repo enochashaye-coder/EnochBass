@@ -12,6 +12,8 @@
 #include "OutputStage.h"  // v3.7: master volume, compressor, Safe Output limiter
 #include <array>   // v3.4 bar locks
 #include "TestPlayer.h"
+#include "Engine/Critic.h"    // v3.16 TAKE COACH
+#include "Engine/SongMap.h"   // v3.16 LISTEN
 #include "Extras.h"   // v3.8: favourite takes, ghost notes, humanize
 
 class EnochSoloProcessor : public juce::AudioProcessor,
@@ -41,7 +43,7 @@ public:
     double getTailLengthSeconds() const override { return 2.0; }
     int getNumPrograms() override { return numPresets(); }
     int getCurrentProgram() override { return currentPreset; }
-    void setCurrentProgram (int i) override { applyPreset (i); }
+    void setCurrentProgram (int i) override { if (i != currentPreset) pendingProgram.store (i); }   // v3.16: hosts call this from any thread, also while loading: done on our timer
     const juce::String getProgramName (int i) override { return presetName (i); }
     void changeProgramName (int, const juce::String&) override {}
     void getStateInformation (juce::MemoryBlock&) override;
@@ -65,7 +67,7 @@ public:
     juce::AudioProcessorValueTreeState apvts;
 
     // actions (message thread)
-    void tryAnother();                 // new seed
+    void tryAnother (bool undoStep = true);                 // new seed
     void historyBack();
     void historyForward();
     void rehumanize();                 // new humanisation roll, same notes
@@ -177,7 +179,7 @@ public:
     bool loadFavourite (int index, juce::String& message);
     bool deleteFavourite (int index);
     const juce::String instanceId { juce::Uuid().toString().substring (0, 12) };
-    int lastSharedNumber = -1; juce::uint32 lastShareWrite = 0;
+    int lastSharedNumber = -1, lastSharedStart = -1; juce::uint32 lastShareWrite = 0;
     int lastSrcForKs = -1;
     void clearSoundFont();
     /** one-shot bass sound for the built-in preview: any single bass note recording (WAV / AIFF / FLAC / MP3) */
@@ -270,6 +272,7 @@ public:
     static int numPresets();
     static juce::String presetName (int i);
     void applyPreset (int i);
+    bool presetChosen = false;                                  // v3.16: a preset was picked in this project (a new one starts without)
 
     // chords typed by the user (message thread)
     void setChordText (const juce::String&);
@@ -363,7 +366,29 @@ private:
     int snapCounter = 0;
 
     // the pattern being edited (message thread only) and its undo / redo history
-    struct EditState { enochsolo::Pattern p; std::vector<enochsolo::BarChord> bc; std::vector<float> busy; };
+    // v3.16: one undo step holds everything that made the take: notes, chords, per-bar settings, seeds, references and the knobs it was
+    // written with, so Undo after a knob, a preset, new chords or a section change brings back exactly what you had
+    struct EditState
+    {
+        enochsolo::Pattern p; std::vector<enochsolo::BarChord> bc; std::vector<float> busy; std::vector<int> speed, section, salt;
+        uint64_t seed = 0, hSeed = 0; int histIndex = -1; bool edited = false, autoStep = false; int library = -1, startBar = -1;
+        std::vector<float> params; juce::String chordText, chordStatus;
+        std::shared_ptr<const enochsolo::RefProfile> ref, groove;
+    };
+    EditState captureEdit() const;
+    void applyEdit (EditState&& e);
+    std::vector<float> genParams() const;
+    std::vector<float> shownParams;                              // the knob values the take on screen was written with
+    bool handEdited = false;                                     // you changed notes by hand since the take was written
+    int shownLibrary = -1;
+    bool skipAutoUndo = false; juce::uint32 lastAutoUndo = 0;
+    void pushAutoUndo();                                         // before a knob rewrites the take (one step per move, not per tick)
+    void regenerateNow();                                        // regenerate at once, without a second undo step
+    bool restoredOldTake = false;                                // project from before v3.16: its time signature is not known yet
+    juce::uint32 sigSince = 0; int sigNum = 0, sigDen = 0;       // the project's time signature has to hold still before Auto follows it
+    std::atomic<int> pendingProgram { -1 };
+    bool bypassReleased = false;                                 // audio thread: notes were let go once since bypass was switched on
+    juce::SpinLock libLock; std::vector<std::shared_ptr<const enochsolo::Library>> oldLibs;   // libraries the audio thread may still look at
     enochsolo::Pattern master;
     std::vector<enochsolo::BarChord> barChords;
     std::vector<float> barBusy;
@@ -447,6 +472,8 @@ private:
     int lastInstrument = -1;
     bool heldOut[16][128] = {};              // notes currently sounding on the MIDI output (so they can be released when the host stops)
     bool wasSendingOut = false;
+
+#include "BrainMembers.h"
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (EnochSoloProcessor)
 };

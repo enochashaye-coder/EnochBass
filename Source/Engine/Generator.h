@@ -102,38 +102,8 @@ struct Settings
     uint64_t hSeed = 1;
 };
 
-// v2.14.1 song sections (used by the bar engine and the transition planner)
-namespace transitions {
-enum Section { SEC_Auto = -1, SEC_Intro = 0, SEC_Verse, SEC_Pre, SEC_Chorus, SEC_Bridge, SEC_Solo, SEC_Outro, SEC_Count };
-inline const char* sectionName (int s)
-{
-    static const char* n[] = { "Intro", "Verse", "Pre-chorus", "Chorus", "Bridge", "Solo", "Outro" };
-    return (s >= 0 && s < SEC_Count) ? n[s] : "Auto";
-}
-/** the section of a bar: your label, or Auto (one section per 8 bars, verse and chorus taking turns; a song of 8 bars or less is one verse) */
-inline int sectionOf (const Settings& S, int bar)
-{
-    for (int b = std::min (bar, (int) S.barSection.size() - 1); b >= 0; --b)
-        if (S.barSection[(size_t) b] >= 0) return S.barSection[(size_t) b];      // a label holds until the next one
-    if (S.bars <= 8) return SEC_Verse;
-    return (bar / 8) % 2 == 0 ? SEC_Verse : SEC_Chorus;
-}
-/** a song with sections: you labelled some bars, or it is long enough for the automatic verse / chorus (over 8 bars); a short loop
-    without labels is one section and keeps your Note Density exactly */
-inline bool songHasSections (const Settings& S) { for (int v : S.barSection) if (v >= 0) return true; return S.bars > 8; }
-inline bool sectionStartsAt (const Settings& S, int bar) { return bar > 0 && bar < S.bars && sectionOf (S, bar) != sectionOf (S, bar - 1); }
-/** how a section shapes the line when the bar's density is not set by hand */
-inline double sectionBusy (int sec)
-{
-    switch (sec) { case SEC_Intro: return -0.2; case SEC_Verse: return -0.05; case SEC_Pre: return 0.05; case SEC_Chorus: return 0.12;
-                   case SEC_Bridge: return 0.0; case SEC_Solo: return 0.1; case SEC_Outro: return -0.2; default: return 0.0; }
-}
-inline int sectionVel (int sec)
-{
-    switch (sec) { case SEC_Intro: return -8; case SEC_Verse: return -3; case SEC_Pre: return 2; case SEC_Chorus: return 7; case SEC_Outro: return -8; default: return 0; }
-}
-
-} // namespace transitions
+constexpr bool kAutoSections = true;      // songs over 8 bars without labels: verse / chorus take turns
+#include "Sections.h"
 
 struct Note
 {
@@ -1551,6 +1521,7 @@ inline Pattern Generator::generate (const Settings& sIn)
             const Range R = instRange (I_Bass, 0);
             detail::planTransitions (notes, s, m, p.chords, R.lo, R.hi, ghosts);
         }
+        if (transitions::songHasSections (s)) for (auto& n : notes) if (n.trans < 0) n.vel = std::clamp (n.vel + transitions::sectionVel (transitions::sectionOf (s, p.barOf (n.start))), 20, 127);     // v2.16: choruses dig in, intros and outros sit back
         p.raw.insert (p.raw.end(), notes.begin(), notes.end());
         p.hasSolo = true;
     }
@@ -1596,6 +1567,9 @@ inline Pattern Generator::generate (const Settings& sIn)
             (void) k;
         }
     }
+    // v3.16: nothing starts after the end of the take (an answer of the second voice could land a hair behind it)
+    p.raw.erase (std::remove_if (p.raw.begin(), p.raw.end(), [&] (const Note& n) { return n.start >= p.lengthBeats - 1e-6; }), p.raw.end());
+    for (auto& n : p.raw) { n.start = std::max (0.0, n.start); n.length = std::clamp (n.length, 0.02, std::max (0.02, p.lengthBeats - n.start)); }
     for (auto& n : p.raw) n.id = p.nextId++;
     finalize (p, s);
     return p;

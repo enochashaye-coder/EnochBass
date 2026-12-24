@@ -47,7 +47,14 @@ inline const std::vector<Tpl>& templates()
     return t;
 }
 
-inline void bestChord (const std::array<double, 12>& chroma, const std::array<double, 12>& bass, int& rootOut, Quality& qOut, double& scoreOut)
+/** v3.16: how well a chord sits in the key: 1 = every note belongs, less for each note from outside (-1 = key not known yet) */
+inline double inKey (int root, const Tpl& t, int keyRoot, bool minor)
+{
+    static const int M[12] = { 1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1 }, m[12] = { 1, 0, 1, 1, 0, 1, 0, 1, 1, 0, 1, 0 };
+    int out = 0; for (auto& x : t.tones) { const int pc = ((root + x.first - keyRoot) % 12 + 12) % 12; const bool lead = minor && pc == 11 && ((root - keyRoot) % 12 + 12) % 12 == 7; if (! (minor ? m : M)[pc] && ! lead) ++out; }
+    return 1.0 - 0.5 * out;
+}
+inline void bestChord (const std::array<double, 12>& chroma, const std::array<double, 12>& bass, int& rootOut, Quality& qOut, double& scoreOut, int keyRoot = -1, bool minor = false)
 {
     double norm = 0, bmax = 1e-9;
     for (int i = 0; i < 12; ++i) { norm += chroma[(size_t) i] * chroma[(size_t) i]; bmax = std::max (bmax, bass[(size_t) i]); }
@@ -58,7 +65,7 @@ inline void bestChord (const std::array<double, 12>& chroma, const std::array<do
         {
             double dot = 0, tn = 0;
             for (auto& tone : t.tones) { dot += chroma[(size_t) ((r + tone.first) % 12)] * tone.second; tn += tone.second * tone.second; }
-            double sc = dot / (norm * std::sqrt (tn)) + t.prior + 0.18 * bass[(size_t) r] / bmax;
+            double sc = dot / (norm * std::sqrt (tn)) + t.prior + 0.18 * bass[(size_t) r] / bmax + (keyRoot >= 0 ? 0.10 * inKey (r, t, keyRoot, minor) : 0.0);
             if (sc > best) { best = sc; br = r; bq = t.q; }
         }
     rootOut = br; qOut = bq; scoreOut = best;
@@ -102,13 +109,25 @@ inline DetectResult finish (const std::vector<std::array<double, 12>>& barChroma
     {
         BarChord bc; bc.set = true;
         int r = 0; Quality q = Quality::Maj; double sc = 0;
-        if (barUsed[(size_t) b]) bestChord (barChroma[(size_t) b], barBass[(size_t) b], r, q, sc);
+        if (barUsed[(size_t) b]) bestChord (barChroma[(size_t) b], barBass[(size_t) b], r, q, sc, res.keyConfidence > 0.03 ? res.keyRoot : -1, res.minor);
         else if (b > 0) { r = (res.keyRoot + res.chords.back().degree) % 12; q = res.chords.back().q; }      // an empty bar repeats the one before
         else { r = res.keyRoot; q = res.minor ? Quality::Min7 : Quality::Maj7; }
         bc.degree = ((r - res.keyRoot) % 12 + 12) % 12; bc.q = q;
         res.chords.push_back (bc); res.rootPc.push_back (r);
         if (b) res.text += " | ";
         res.text += chordName (r, q);
+    }
+    // v3.16: a major key and its relative minor share every note: the one whose home chord opens and fills the song is the key
+    {
+        const int rel = (res.keyRoot + (res.minor ? 3 : 9)) % 12; double here = 0, there = 0; const int nB = (int) res.chords.size();
+        for (int b = 0; b < nB; ++b)
+        {
+            const auto q = res.chords[(size_t) b].q; const bool mn = q == Quality::Min || q == Quality::Min7 || q == Quality::Min6 || q == Quality::Min9;
+            const double w = 1.0 + (b == 0 ? 0.25 * nB : 0.0) + (b == nB - 1 ? 0.1 * nB : 0.0);
+            if (res.rootPc[(size_t) b] == res.keyRoot && mn == res.minor) here += w; if (res.rootPc[(size_t) b] == rel && mn != res.minor) there += w;
+        }
+        if (there > here + 0.01)
+        { const int shift = ((res.keyRoot - rel) % 12 + 12) % 12; res.keyRoot = rel; res.minor = ! res.minor; for (auto& c : res.chords) c.degree = (c.degree + shift) % 12; }
     }
     res.bars = (int) res.chords.size();
     res.ok = true;
@@ -180,8 +199,10 @@ inline DetectResult detectChordsFromAudio (const std::vector<float>& mono, doubl
         wOf[(size_t) k] = (float) (1.0 / std::sqrt (std::max (1.0, f / 200.0)));      // gentle tilt: the low harmonics carry the chord
         isBass[(size_t) k] = f < 230.0;
     }
+    double loudest = 0; for (size_t i = 0; i + (size_t) hop <= x.size(); i += (size_t) hop) { double e = 0; for (int k = 0; k < hop; ++k) e += (double) x[i + (size_t) k] * x[i + (size_t) k]; loudest = std::max (loudest, e); }
     for (int pos = 0; pos + N <= (int) x.size(); pos += hop)
     {
+        { double e = 0; for (int k = 0; k < hop; ++k) { const double v = x[(size_t) (pos + N / 2 - hop / 2 + k)]; e += v * v; } if (e < loudest * 1.0e-5) continue; }     // v3.16: a gap (50 dB down) is not a chord
         const double tc = (pos + N * 0.5) / fs;
         const int b = std::min (nb - 1, (int) std::floor (tc / barSec));
         for (int i = 0; i < N; ++i) buf[(size_t) i] = x[(size_t) (pos + i)] * win[(size_t) i];
@@ -191,7 +212,7 @@ inline DetectResult detectChordsFromAudio (const std::vector<float>& mono, doubl
         {
             if (pcOf[(size_t) k] < 0) continue;
             const double m = std::sqrt (std::abs (buf[(size_t) k])) * wOf[(size_t) k];      // compressed magnitude
-            fr[(size_t) pcOf[(size_t) k]] += m;
+            fr[(size_t) pcOf[(size_t) k]] += k * binHz < 127.0 ? 0.35 * m : m;       // v3.16: down there kick drums sweep through notes that are not in the chord
             if (isBass[(size_t) k]) fb[(size_t) pcOf[(size_t) k]] += m;
         }
         double e = 0; for (double v : fr) e += v;
@@ -201,6 +222,9 @@ inline DetectResult detectChordsFromAudio (const std::vector<float>& mono, doubl
     }
     std::vector<char> used ((size_t) nb, 0);
     for (int b = 0; b < nb; ++b) used[(size_t) b] = bw[(size_t) b] > 0.5 ? 1 : 0;
+    // v3.16: every note also sounds its overtones: the 3rd is a fifth above and the 5th a major third above. Left in, they turn a plain
+    // triad into a 7th or 9th chord, so their share is taken out before the chord is named
+    for (auto& c : chroma) { const auto o = c; for (int i = 0; i < 12; ++i) c[(size_t) i] = std::max (0.0, o[(size_t) i] - 0.38 * o[(size_t) ((i + 5) % 12)] - 0.14 * o[(size_t) ((i + 8) % 12)]); }
     return chorddetect::finish (chroma, bass, used);
 }
 } // namespace enochsolo

@@ -114,6 +114,17 @@ struct GhostSet
     juce::String plugin, id;
     double barBeats = 4.0, lengthBeats = 0.0;
     std::vector<GhostNote> notes;
+    // v3.16 / v2.16 BAND LINK: the harmony and form of the take, so the other plugin can follow it
+    struct Ch { int root = 0, quality = 0, mode = -1; };
+    int keyRoot = 0, scale = 0, bars = 0, startBar = 0; bool sameProcess = false;
+    std::vector<Ch> chords; std::vector<int> sections;
+    juce::String harmonyKey() const
+    {
+        juce::String s; s << keyRoot << '/' << scale << '/' << bars << '/' << startBar << '/' << juce::String (barBeats, 3) << '/';
+        for (auto& c : chords) s << c.root << '.' << c.quality << '.' << c.mode << ' ';
+        s << '/'; for (int v : sections) s << v << ' ';
+        return s;
+    }
 };
 
 inline juce::File shareDir()
@@ -132,6 +143,9 @@ inline void publishShare (const GhostSet& g)
 {
     juce::String t;
     t << "plugin=" << g.plugin << "\npid=" << processNumber() << "\nbarBeats=" << g.barBeats << "\nlength=" << g.lengthBeats << "\n";
+    t << "key=" << g.keyRoot << "\nscale=" << g.scale << "\nbars=" << g.bars << "\nstart=" << g.startBar << "\nchords="; for (auto& c : g.chords) t << c.root << '.' << c.quality << '.' << c.mode << ' ';
+    t << "\nsections="; for (int v : g.sections) t << v << ' ';
+    t << "\n";
     for (auto& n : g.notes) t << juce::String (n.start, 4) << ',' << juce::String (n.length, 4) << ',' << n.pitch << ',' << n.track << '\n';
     shareFile (g.plugin, g.id).replaceWithText (t);
 }
@@ -157,18 +171,26 @@ inline bool readOtherShare (const juce::String& self, GhostSet& out, juce::Time&
         if (f.getFileName().startsWith (mine + "_")) continue;
         const auto t = f.getLastModificationTime();
         if (juce::Time::getCurrentTime() - t > juce::RelativeTime::days (1)) continue;
-        const bool same = f.loadFileAsString().fromFirstOccurrenceOf ("pid=", false, false).upToFirstOccurrenceOf ("\n", false, false) == pidNow;
+        const bool same = f.loadFileAsString().fromFirstOccurrenceOf ("pid=", false, false).upToFirstOccurrenceOf ("\n", false, false).trim() == pidNow;      // v3.16: the line ends with CR LF, so this never matched before
         if (best == juce::File() || (same && ! bestSame) || (same == bestSame && t > bestT)) { best = f; bestT = t; bestSame = same; }
     }
     if (best == juce::File()) return false;
     if (best.getLastModificationTime() == stamp && ! out.notes.empty()) return true;     // unchanged
     stamp = best.getLastModificationTime();
-    GhostSet g;
+    GhostSet g; g.sameProcess = bestSame;
     juce::StringArray lines; best.readLines (lines);
     for (auto& l : lines)
     {
         if (l.startsWith ("plugin=")) g.plugin = l.fromFirstOccurrenceOf ("=", false, false);
         else if (l.startsWith ("barBeats=")) g.barBeats = juce::jmax (0.5, l.fromFirstOccurrenceOf ("=", false, false).getDoubleValue());
+        else if (l.startsWith ("key=")) g.keyRoot = juce::jlimit (0, 11, l.fromFirstOccurrenceOf ("=", false, false).getIntValue());
+        else if (l.startsWith ("scale=")) g.scale = l.fromFirstOccurrenceOf ("=", false, false).getIntValue();
+        else if (l.startsWith ("bars=")) g.bars = juce::jlimit (0, 256, l.fromFirstOccurrenceOf ("=", false, false).getIntValue());
+        else if (l.startsWith ("start=")) g.startBar = juce::jlimit (0, 127, l.fromFirstOccurrenceOf ("=", false, false).getIntValue());
+        else if (l.startsWith ("chords="))
+            for (auto& c : juce::StringArray::fromTokens (l.fromFirstOccurrenceOf ("=", false, false), " ", "")) { auto f = juce::StringArray::fromTokens (c, ".", ""); if (f.size() == 3 && g.chords.size() < 256) g.chords.push_back ({ juce::jlimit (0, 11, f[0].getIntValue()), f[1].getIntValue(), f[2].getIntValue() }); }
+        else if (l.startsWith ("sections="))
+        { for (auto& c : juce::StringArray::fromTokens (l.fromFirstOccurrenceOf ("=", false, false), " ", "")) if (c.isNotEmpty() && g.sections.size() < 256) g.sections.push_back (juce::jlimit (-1, 6, c.getIntValue())); }
         else if (l.startsWith ("length=")) g.lengthBeats = l.fromFirstOccurrenceOf ("=", false, false).getDoubleValue();
         else if (l.containsChar (',') && g.notes.size() < 20000)
         {

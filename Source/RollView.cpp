@@ -511,7 +511,8 @@ void RollView::drawShape (int shape, int lane, double t0, double t1)
     const auto& P = snap->pattern;
     if (t1 - t0 < 0.01) { t0 = 0; t1 = P.lengthBeats; }
     const int maxV = lane == L_Bend ? 16383 : 127, mid = lane == L_Bend ? 8192 : 64;
-    const double unit = 8192.0 / std::max (1, P.s.bendRange);          // one semitone in bend units
+    const auto* bl = artLib();                                          // v3.16: the bend range of the instrument's own profile, when it gives one
+    const double unit = 8192.0 / std::max (1, bl != nullptr && bl->pbRange > 0 ? bl->pbRange : P.s.bendRange);          // one semitone in bend units
     const double period = std::max (0.1, (P.s.bpm / 60.0) / 5.8);      // beats per vibrato cycle (about 5.8 Hz)
     const double step = (shape == 4) ? period / 8.0 : 0.125;
     std::vector<CtrlPoint> pts;
@@ -587,14 +588,6 @@ void RollView::paint (juce::Graphics& g)
                 g.setColour (LF::red().interpolatedWith (T.accent, 1.f - busy[(size_t) bar]));
                 g.fillRect (cell.getX() + 4.f, cell.getBottom() - 4.f, (cell.getWidth() - 8.f) * busy[(size_t) bar], 2.f);
             }
-            // v2.14.1: where a song section starts, its name in the corner of the chord cell (right-click a chord > Section)
-            if (P.bars > 1 && (bar == 0 || proc.sectionAt (bar) != proc.sectionAt (bar - 1)) && cell.getWidth() > 50.f)
-            {
-                const juce::String sn = juce::String (enochsolo::transitions::sectionName (proc.sectionAt (bar))).toUpperCase();
-                g.setFont (juce::Font (juce::FontOptions (9.f, juce::Font::bold)));
-                g.setColour (sel ? juce::Colours::black.withAlpha (0.75f) : juce::Colour (0xff6f8ff0));
-                g.drawText (sn, cell.reduced (6.f, 1.f).removeFromTop (10.f), juce::Justification::topLeft);
-            }
         }
     }
 
@@ -609,6 +602,13 @@ void RollView::paint (juce::Graphics& g)
             const float x = xOf (G, bar * bb);
             g.setColour (LF::dim()); g.drawVerticalLine ((int) x, G.ruler.getY(), G.ruler.getBottom());
             if (bar < P.bars) g.drawText (juce::String (bar + 1), (int) x + 3, (int) G.ruler.getY(), 30, (int) G.ruler.getHeight(), juce::Justification::centredLeft);
+            // where a song section starts, its name beside the bar number (right-click a chord > Section)
+            if (bar < P.bars && P.bars > 1 && (bar == 0 || proc.sectionAt (bar) != proc.sectionAt (bar - 1)))
+            {
+                juce::Graphics::ScopedSaveState sv (g);
+                g.setFont (juce::Font (juce::FontOptions (9.5f, juce::Font::bold))); g.setColour (juce::Colour (0xff7f9cff));
+                g.drawText (juce::String (enochsolo::transitions::sectionName (proc.sectionAt (bar))).toUpperCase(), (int) x + (bar < 9 ? 14 : bar < 99 ? 20 : 27), (int) G.ruler.getY(), 80, (int) G.ruler.getHeight(), juce::Justification::centredLeft);
+            }
         }
         if (G.ppb > 40.f)
             for (double t = 0; t < G.len; t += 1.0)
@@ -2216,6 +2216,7 @@ void RollView::duplicateSelected()
             c.length = std::min (c.length, totalBeats() - c.start); c.id = proc.allocNoteId(); c.weight = metricWeight (c.start);
             ns.insert (c.id); v.push_back (c);
         }
+    if (ns.empty()) { if (onMessage) onMessage ("No room after these notes: the take ends there."); return; }
     selected = ns; commit (std::move (v));
 }
 
@@ -2228,6 +2229,7 @@ void RollView::quantizeSelected()
         if (n.track != 2 && (all || selected.count (n.id)))
         {
             n.start = std::max (0.0, std::round (n.start / gb) * gb);
+            if (n.start >= totalBeats() - 1e-6) n.start = std::max (0.0, totalBeats() - gb);     // v3.16: a note just before the end is not pushed out of the take
             n.length = std::max (gb, std::round (n.length / gb) * gb);
             if (n.start + n.length > totalBeats()) n.length = std::max (0.0625, totalBeats() - n.start);
             n.weight = metricWeight (n.start);

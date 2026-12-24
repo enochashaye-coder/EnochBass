@@ -1,4 +1,30 @@
-# Enoch Bass v2.14.1  (Windows VST3 instrument)
+# Enoch Bass v2.16  (Windows VST3 instrument)
+## v2.16: ENOCH BRAIN, and a full bug hunt
+### New
+- **LISTEN** (button beside the chord box). Press it and play your song once. Enoch hears it through its side-chain input (or its chords as MIDI) and learns the key, a chord for every bar, where the drums hit, and the sections from how loud the song is. Then it writes the bass line to fit, starting at the bar you played from. Up to 128 bars. One Undo puts everything back.
+  - No side-chain? BRAIN > SONG FILE (or drop a bounce on the LISTEN column). The file has to start on a bar line; the project tempo is used. Choose what to learn with Chords, Groove and Sections.
+- **BAND LINK** (BRAIN drawer). Turn on *Play as one band* in one plugin and it follows Enoch Solo in the same project: key, chords, length, start bar and sections. The coach also hears where the two parts clash. Notes you edited by hand are kept and only moved onto the new chords.
+- **TAKE COACH** (BRAIN drawer; the score is on the button). Every take gets a score out of 100 for harmony, shape, groove, space and playability, a chart of every bar (click one to select it) and a tip on what holds it back.
+  - **BEST TAKE** writes up to 400 takes in a moment, listens to each and keeps the best. Your chords stay.
+  - **FIX WEAK BARS** writes the two weakest unlocked bars again, and only keeps them if the take gets better.
+  - **TASTE**: takes you drag out, save or star teach Enoch what you like, per instrument, and BEST TAKE leans that way. It stays on your PC; click TASTE to forget it.
+- **Sections shape the whole line.** Choruses dig in and intros and outros sit back, not only at the transitions.
+### Fixed
+- **Opening a project in 3/4, 6/8 and so on with Time Sig on Auto no longer rewrites your take.** Enoch assumed 4/4 until the DAW answered, and your edited notes were lost.
+- One 2/4 bar in the project no longer rewrites the take while the song plays, and Auto never overwrites notes you edited.
+- **Undo brings back everything**: moving a knob, a preset, typed chords, a style, a reference, a groove, detected chords, a section, and per-bar settings are now each one undo step, and the knobs go back too. Before, a knob could wipe hand edits for good.
+- After Undo, a knob rewrote the take you had just undone, and a saved project could reopen with other chords.
+- Phrase splits, phrase locks and the WHY of each articulation are saved with the project.
+- A cleared style reference, a cleared groove and "Standard layout" stay cleared after reopening.
+- Bypass releases the notes once (it sent about 100 MIDI messages in every audio block), and the side-chain no longer leaks to the output.
+- A DAW that re-sends the current program no longer replaces your take.
+- Saving a key-switch profile while the DAW plays could crash: fixed.
+- Two parts on one MIDI channel no longer cut each other off or leave a note hanging.
+- Chord detection hears triads as triads (overtones turned them into 7ths and 9ths), ignores silence and kick drums, tells A minor from C major, and reads up to 128 bars (was 32).
+- The chord box follows presets and Undo (clicking away used to type the old chords back in). A new project no longer names a preset it is not using.
+- Ghost notes always come from the Enoch Solo in this project first.
+- Quantize no longer pushes a note off the end of the take. Drawn bends use the profile's bend range. Save .mid says so when it cannot write the file.
+
 ## v2.15: library-aware playing
 - **EZbass Playing Style** (Edit profile > PLAYER): set it to what EZbass is set to. On Finger or Pick, slaps and pops become accents, because the instrument can't slap in that style.
 - **Instrument profiles know more about the instrument** (ROUTING > Edit profile, new PLAYER row and the row below it):
