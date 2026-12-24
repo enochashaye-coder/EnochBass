@@ -449,7 +449,8 @@ private:
     std::atomic<bool> hostRecording { false }, scSeen { false };
     std::atomic<int> measMode { 0 }, measStatus { 0 }, measPart { 0 }, measHits { 0 }, lateEvents { 0 }, lastBlock { 0 };
     std::atomic<float> measResult { 0.f }, measSpread { 0.f };
-    int measChannel = 1, measPitch = 48; bool measActive = false, measWaiting = false; int64_t measClock = 0, measNext = 0, measWaitStart = 0, measOffAt = -1;
+    std::atomic<int> measChannel { 1 }, measPitch { 48 }; std::atomic<bool> measActive { false }; bool measWaiting = false;      // v3.16: set by the TIMING page, read while playing
+    int64_t measClock = 0, measNext = 0, measWaitStart = 0, measOffAt = -1;
     int measTries = 0, measFoundN = 0; std::array<double, 16> measFound {}; float measNoise = 0.f, measThr = 0.f; int clickPos = -1;
     double liveFloor = -1e9;
     juce::AudioBuffer<float> scBuf;
