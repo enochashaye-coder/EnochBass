@@ -152,8 +152,8 @@ private:
 
     EnochSoloProcessor& proc;
     std::vector<K> knobs;
-    std::vector<std::unique_ptr<juce::ButtonParameterAttachment>> batts;
     juce::ToggleButton compOn, limOn;
+    std::vector<std::unique_ptr<juce::ButtonParameterAttachment>> batts;      // v3.16: after the buttons, so they go first when the window closes (the other way round wrote into freed memory)
     juce::Label title, hint;
     juce::Rectangle<int> meterRect;
     float shown[2] = { 0.f, 0.f }, hold[2] = { 0.f, 0.f }, grShown = 0.f;

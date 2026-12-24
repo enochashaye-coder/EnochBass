@@ -10,6 +10,8 @@
   - **TASTE**: takes you drag out, save or star teach Enoch what you like, per instrument, and BEST TAKE leans that way. It stays on your PC; click TASTE to forget it.
 - **Sections shape the whole line.** Choruses dig in and intros and outros sit back, not only at the transitions.
 ### Fixed
+- **The last bar ends on its own chord.** With Loop off, the bass always held the key's root there, so a song ending on G7 in C got a C under it. It now holds the root of the last chord.
+- **Closing the plugin window could crash the DAW.** Two switches on the OUTPUT page were taken apart in the wrong order, which wrote into freed memory every time the window closed.
 - **Opening a project in 3/4, 6/8 and so on with Time Sig on Auto no longer rewrites your take.** Enoch assumed 4/4 until the DAW answered, and your edited notes were lost.
 - One 2/4 bar in the project no longer rewrites the take while the song plays, and Auto never overwrites notes you edited.
 - **Undo brings back everything**: moving a knob, a preset, typed chords, a style, a reference, a groove, detected chords, a section, and per-bar settings are now each one undo step, and the knobs go back too. Before, a knob could wipe hand edits for good.

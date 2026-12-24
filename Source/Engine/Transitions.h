@@ -156,9 +156,12 @@ inline Report plan (std::vector<Note>& notes, const Settings& S, const Meter& m,
             }
             else
             {
-                // resolution: the tonic (the key's root) on beat 1, held to the end of the song
+                // resolution: the root of the last bar's chord on beat 1, held to the end of the song. v2.16: it was always the key's root, which
+                // clashed whenever the song ends on another chord (C held under a G7)
                 const int first = (int) in.front();
-                const int keyRoot = nearOct (S.keyRoot, notes[(size_t) first].pitch);
+                const ChordSpan* endCh = chords.empty() ? nullptr : &chords.back();
+                for (auto& c : chords) if (bar * bb >= c.start - 1e-6 && bar * bb < c.end - 1e-6) { endCh = &c; break; }
+                const int keyRoot = nearOct (endCh != nullptr ? endCh->rootPc : S.keyRoot, notes[(size_t) first].pitch);
                 for (auto it = notes.begin(); it != notes.end();)
                     if (it->track == 0 && it->voice == 0 && it->start > bar * bb + 1e-6 && it->start < e - 1e-6) it = notes.erase (it); else ++it;
                 for (auto& n : notes)
