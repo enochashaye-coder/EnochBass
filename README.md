@@ -1,4 +1,8 @@
-# Enoch Bass v2.16  (Windows VST3 instrument)
+# Enoch Bass v2.16.1  (Windows VST3 instrument)
+## v2.16.1: three small fixes
+- **A locked bar stays in its own bar when the time signature changes.** Locked in 4/4 and moved to 3/4, its last notes ran into the next bar, or past the end of the take. They are now left out.
+- **A locked bar comes back when you shorten the take and make it long again.** It came back silent.
+- At 96 kHz and more, the very lowest keys on the plucked sounds wrote outside their memory. They no longer do.
 ## v2.16: ENOCH BRAIN, and a full bug hunt
 ### New
 - **LISTEN** (button beside the chord box). Press it and play your song once. Enoch hears it through its side-chain input (or its chords as MIDI) and learns the key, a chord for every bar, where the drums hit, and the sections from how loud the song is. Then it writes the bass line to fit, starting at the bar you played from. Up to 128 bars. One Undo puts everything back.

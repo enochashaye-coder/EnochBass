@@ -57,7 +57,9 @@ inline void restoreBars (Pattern& p, const Saved& saved)
         if (kv.first < 0 || kv.first >= p.bars) continue;
         for (Note n : kv.second)
         {
+            if (n.start >= barLen (p) - 1e-6) continue;                      // v3.16.1 / v2.16.1: the bar was longer when it was locked (another time signature)
             n.start += kv.first * barLen (p);
+            n.length = std::clamp (n.length, 0.02, std::max (0.02, p.lengthBeats - n.start));
             n.id = p.nextId++;
             p.raw.push_back (n);
         }

@@ -747,9 +747,9 @@ void EnochSoloProcessor::applyBarLocks (enochsolo::Pattern& p, bool restore)
     enochsolo::barlock::enforceScale (p, scaleLockBars, scaleLockAll());
     if (! lockedBars.empty())
     {
-        std::set<int> keys;
-        for (const auto& kv : lockedBars) keys.insert (kv.first);
-        lockedBars = enochsolo::barlock::captureBars (p, keys);
+        std::set<int> keys;                                                  // v3.16.1 / v2.16.1: a locked bar past the end of a shortened take keeps its notes for when the take is long again
+        for (const auto& kv : lockedBars) if (kv.first < p.bars) keys.insert (kv.first);
+        for (auto& kv : enochsolo::barlock::captureBars (p, keys)) lockedBars[kv.first] = std::move (kv.second);
     }
 }
 
@@ -757,8 +757,8 @@ void EnochSoloProcessor::refreshLockedBars()
 {
     if (lockedBars.empty()) return;
     std::set<int> keys;
-    for (const auto& kv : lockedBars) keys.insert (kv.first);
-    lockedBars = enochsolo::barlock::captureBars (master, keys);
+    for (const auto& kv : lockedBars) if (kv.first < master.bars) keys.insert (kv.first);
+    for (auto& kv : enochsolo::barlock::captureBars (master, keys)) lockedBars[kv.first] = std::move (kv.second);
 }
 
 void EnochSoloProcessor::setBarLocks (int bar0, int bar1, bool lock)

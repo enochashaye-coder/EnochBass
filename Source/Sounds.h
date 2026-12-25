@@ -1032,7 +1032,7 @@ private:
         t60 *= 1.f + (pend.t60Mul - 1.f) * gc.realism;
         v.loopD = std::min (0.95f, v.loopD + pend.dampAdd * gc.realism);
         v.loopG = std::min (0.99996f, std::pow (10.f, -3.f / (t60 * f0)));
-        v.D = std::max (4.f, sr / f0 - v.loopD / (1.f - v.loopD) - 0.5f);
+        v.D = std::min ((float) (kBuf - 8), std::max (4.f, sr / f0 - v.loopD / (1.f - v.loopD) - 0.5f));          // the lowest keys at 96 kHz and more are longer than the string buffer
         const int N = (int) std::ceil (v.D) + 2;
         // excitation: noise with the pick position comb and a velocity dependent brightness
         float* ex = scratch.data();
